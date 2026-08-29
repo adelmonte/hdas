@@ -215,7 +215,7 @@ pub fn run_monitor() -> Result<()> {
     let config = crate::config::Config::load()?;
 
     let pm = crate::pkgmgr::PkgMgr::detect()
-        .ok_or_else(|| anyhow::anyhow!("No supported package manager found (need pacman, dpkg, rpm, xbps, or apk)"))?;
+        .ok_or_else(|| anyhow::anyhow!("No supported package manager found (need pacman, portage, dpkg, rpm, xbps, or apk)"))?;
 
     println!("HDAS Monitor starting...");
     println!("Package manager: {}", pm.name());

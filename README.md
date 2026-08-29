@@ -17,7 +17,7 @@ HDAS attaches eBPF programs to the kernel's `openat` and `openat2` syscalls to t
 - **eBPF-based monitoring** — Kernel-level file access tracking with negligible overhead
 - **Process tree walking** — Attributes files from child processes (browser threads, worker pools) to their parent package
 - **Creator vs accessor tracking** — Distinguishes which package *created* a file from which *last accessed* it
-- **Multi-distro support** — Auto-detects pacman, dpkg, rpm, xbps, and apk at runtime
+- **Multi-distro support** — Auto-detects pacman, portage, dpkg, rpm, xbps, and apk at runtime
 - **Configurable directories** — Monitor home dotdirs and absolute paths like `/etc/` with per-directory depth settings
 - **Orphan detection** — Find files from packages that are no longer installed
 - **Safe cleanup** — Delete files by package with dry-run and confirmation prompts, including symlink-aware deletion
@@ -29,7 +29,7 @@ HDAS attaches eBPF programs to the kernel's `openat` and `openat2` syscalls to t
 ## Requirements
 
 - Linux kernel 5.8+ with eBPF support
-- A supported package manager: pacman, dpkg, rpm, xbps, or apk
+- A supported package manager: pacman, portage, dpkg, rpm, xbps, or apk
 - `clang` and `libbpf` for building
 - Root privileges for monitoring
 
@@ -352,7 +352,7 @@ When a file access event is received, HDAS determines the responsible package by
 2. Querying the system package manager to find which package owns that binary
 3. Caching results by binary path so repeated accesses don't re-query
 
-The package manager is auto-detected at startup (pacman, dpkg, rpm, xbps, or apk).
+The package manager is auto-detected at startup (pacman, portage, dpkg, rpm, xbps, or apk).
 
 **Example:** Firefox opens `~/.cache/mozilla/cookies.sqlite`
 ```
@@ -421,7 +421,7 @@ hdas/
 │   ├── query.rs     # Query commands, JSON/colored output
 │   ├── cleanup.rs   # File deletion, symlink handling
 │   ├── config.rs    # Configuration loading and defaults
-│   └── pkgmgr.rs    # Package manager abstraction (pacman, dpkg, rpm, xbps, apk)
+│   └── pkgmgr.rs    # Package manager abstraction (pacman, portage, dpkg, rpm, xbps, apk)
 ├── bpf/
 │   └── monitor.bpf.c  # eBPF kernel program
 ├── build.rs         # Compiles eBPF code at build time
