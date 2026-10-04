@@ -99,7 +99,7 @@ sudo journalctl -u hdas@YOUR_USERNAME -f   # logs
 sudo install -Dm644 init/dinit/hdas /etc/dinit.d/hdas
 sudo install -Dm644 init/hdas.default /etc/default/hdas   # then set HDAS_USER
 sudo dinitctl enable hdas
-sudo dinitctl catlog hdas   # logs
+sudo dinitctl catlog hdas   # startup messages and errors (events not logged, via --quiet)
 ```
 
 **OpenRC** (Gentoo, Alpine, Artix)
