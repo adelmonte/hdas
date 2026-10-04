@@ -214,8 +214,7 @@ fn build_kernel_patterns(home: &std::path::Path, monitored_dirs: &[crate::config
 pub fn run_monitor() -> Result<()> {
     let config = crate::config::Config::load()?;
 
-    let pm = crate::pkgmgr::PkgMgr::detect()
-        .ok_or_else(|| anyhow::anyhow!("No supported package manager found (need pacman, portage, dpkg, rpm, xbps, or apk)"))?;
+    let pm = crate::pkgmgr::PkgMgr::resolve(&config)?;
 
     println!("HDAS Monitor starting...");
     println!("Package manager: {}", pm.name());

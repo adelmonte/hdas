@@ -448,6 +448,10 @@ pub fn validate_config(json: bool) -> Result<()> {
         }
     }
 
+    if let Err(e) = crate::pkgmgr::PkgMgr::resolve(&config) {
+        errors.push(e.to_string());
+    }
+
     // Check tracking depth
     if config.tracking_depth > 5 {
         warnings.push(format!(
@@ -560,6 +564,7 @@ struct StatusOutput {
     monitored_dirs: Vec<String>,
     ignored_processes_count: usize,
     auto_prune: bool,
+    package_manager: Option<String>,
 }
 
 pub fn show_status(json: bool) -> Result<()> {
@@ -585,6 +590,7 @@ pub fn show_status(json: bool) -> Result<()> {
     };
 
     let last_event_str = last_event.map(|ts| format_time(ts));
+    let package_manager = crate::pkgmgr::PkgMgr::resolve(&config).ok().map(|pm| pm.name().to_string());
 
     let dirs: Vec<String> = config.monitored_dirs.iter().map(|d| {
         match d.depth {
@@ -609,6 +615,7 @@ pub fn show_status(json: bool) -> Result<()> {
             monitored_dirs: dirs,
             ignored_processes_count: config.ignored_processes.len(),
             auto_prune: config.auto_prune,
+            package_manager: package_manager.clone(),
         };
         println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
@@ -665,6 +672,7 @@ pub fn show_status(json: bool) -> Result<()> {
     println!("{}", dirs.join(", "));
     println!("Ignored processes: {}", config.ignored_processes.len());
     println!("Auto-prune: {}", config.auto_prune);
+    println!("Package manager: {}", package_manager.as_deref().unwrap_or("(none found)"));
 
     Ok(())
 }
@@ -795,8 +803,7 @@ fn find_matching_dir(
 /// Re-check orphan files against the package manager and fix misattributions.
 /// Returns (reassigned, removed) counts.
 fn recheck_orphans(db: &crate::db::Database) -> Result<(Vec<(String, String, String)>, usize)> {
-    let pm = crate::pkgmgr::PkgMgr::detect()
-        .ok_or_else(|| anyhow::anyhow!("No supported package manager found"))?;
+    let pm = crate::pkgmgr::PkgMgr::resolve(&Config::load()?)?;
 
     let orphans = db.get_orphans()?;
     if orphans.is_empty() {

@@ -377,8 +377,7 @@ impl Database {
     }
 
     pub fn get_orphans(&self) -> Result<Vec<String>> {
-        let pm = crate::pkgmgr::PkgMgr::detect()
-            .ok_or_else(|| anyhow::anyhow!("No supported package manager found (need pacman, portage, dpkg, rpm, xbps, or apk)"))?;
+        let pm = crate::pkgmgr::PkgMgr::resolve(&crate::config::Config::load()?)?;
 
         let installed = pm.list_installed()
             .map_err(|e| anyhow::anyhow!("Failed to list installed packages via {}: {}", pm.name(), e))?;

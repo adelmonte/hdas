@@ -14,18 +14,90 @@ pub enum PkgMgr {
 }
 
 impl PkgMgr {
-    /// Auto-detect the system package manager by checking which binaries exist.
+    /// Pick the package manager: the config override if set, otherwise
+    /// auto-detection.
+    pub fn resolve(config: &crate::config::Config) -> anyhow::Result<Self> {
+        match config.package_manager.as_deref() {
+            None | Some("auto") => Self::detect().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No supported package manager found (need {}); set package_manager in the config to override",
+                    Self::ALL_NAMES.join(", ")
+                )
+            }),
+            Some(name) => Self::from_name(name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown package_manager '{}' in config (expected auto, {})",
+                    name,
+                    Self::ALL_NAMES.join(", ")
+                )
+            }),
+        }
+    }
+
+    pub const ALL_NAMES: &'static [&'static str] = &["pacman", "portage", "dpkg", "rpm", "xbps", "apk"];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "pacman" => Some(Self::Pacman),
+            "portage" | "emerge" => Some(Self::Portage),
+            "dpkg" | "apt" => Some(Self::Dpkg),
+            "rpm" | "dnf" | "zypper" => Some(Self::Rpm),
+            "xbps" => Some(Self::Xbps),
+            "apk" => Some(Self::Apk),
+            _ => None,
+        }
+    }
+
+    /// Auto-detect the system package manager. /etc/os-release names the
+    /// native one, which matters when foreign managers are also installed
+    /// (dpkg/rpm on Arch or Gentoo for unpacking packages); probing for
+    /// binaries is the fallback.
     pub fn detect() -> Option<Self> {
-        // Order matters: the distro-native manager comes before the alien
-        // helpers (dpkg/rpm) that Gentoo users often have installed for
-        // extracting foreign packages.
-        if which("pacman") { return Some(Self::Pacman); }
-        if which("emerge") { return Some(Self::Portage); }
-        if which("dpkg")   { return Some(Self::Dpkg); }
-        if which("rpm")    { return Some(Self::Rpm); }
-        if which("xbps-query") { return Some(Self::Xbps); }
-        if which("apk")    { return Some(Self::Apk); }
-        None
+        let os_release = std::fs::read_to_string("/etc/os-release")
+            .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+            .unwrap_or_default();
+        if let Some(pm) = Self::from_os_release(&os_release) {
+            if pm.is_available() {
+                return Some(pm);
+            }
+        }
+
+        [Self::Pacman, Self::Portage, Self::Dpkg, Self::Rpm, Self::Xbps, Self::Apk]
+            .into_iter()
+            .find(|pm| pm.is_available())
+    }
+
+    fn from_os_release(content: &str) -> Option<Self> {
+        let field = |key: &str| {
+            content.lines().find_map(|line| {
+                let value = line.strip_prefix(key)?.strip_prefix('=')?;
+                Some(value.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+            })
+        };
+        let ids = [field("ID"), field("ID_LIKE")];
+        ids.iter()
+            .flatten()
+            .flat_map(|v| v.split_whitespace())
+            .find_map(|id| match id {
+                "arch" | "archlinux" => Some(Self::Pacman),
+                "gentoo" => Some(Self::Portage),
+                "debian" | "ubuntu" => Some(Self::Dpkg),
+                "fedora" | "rhel" | "centos" | "suse" | "opensuse" | "mageia" => Some(Self::Rpm),
+                "void" => Some(Self::Xbps),
+                "alpine" => Some(Self::Apk),
+                _ => None,
+            })
+    }
+
+    fn is_available(&self) -> bool {
+        match self {
+            Self::Pacman  => which("pacman"),
+            Self::Portage => which("emerge") || std::path::Path::new("/var/db/pkg").is_dir(),
+            Self::Dpkg    => which("dpkg"),
+            Self::Rpm     => which("rpm"),
+            Self::Xbps    => which("xbps-query"),
+            Self::Apk     => which("apk"),
+        }
     }
 
     /// The name of this package manager's own binary (used for the
@@ -346,7 +418,20 @@ fn which(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_owner_in_vdb, parse_contents_line, strip_package_version};
+    use super::{find_owner_in_vdb, parse_contents_line, strip_package_version, PkgMgr};
+
+    #[test]
+    fn os_release_detection() {
+        let cachy = "NAME=\"CachyOS Linux\"\nID=cachyos\nID_LIKE=arch\n";
+        assert_eq!(PkgMgr::from_os_release(cachy), Some(PkgMgr::Pacman));
+        let mint = "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n";
+        assert_eq!(PkgMgr::from_os_release(mint), Some(PkgMgr::Dpkg));
+        let leap = "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n";
+        assert_eq!(PkgMgr::from_os_release(leap), Some(PkgMgr::Rpm));
+        assert_eq!(PkgMgr::from_os_release("ID=gentoo\n"), Some(PkgMgr::Portage));
+        assert_eq!(PkgMgr::from_os_release("ID=nixos\n"), None);
+        assert_eq!(PkgMgr::from_os_release(""), None);
+    }
 
     #[test]
     fn strips_version_suffix() {

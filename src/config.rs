@@ -63,6 +63,10 @@ pub struct Config {
 
     #[serde(default = "default_auto_prune")]
     pub auto_prune: bool,
+
+    /// Package manager override; None or "auto" means auto-detect
+    #[serde(default)]
+    pub package_manager: Option<String>,
 }
 
 fn default_monitored_dirs() -> Vec<MonitoredDir> {
@@ -149,6 +153,7 @@ impl Default for Config {
             excluded_paths: default_excluded_paths(),
             tracking_depth: default_tracking_depth(),
             auto_prune: default_auto_prune(),
+            package_manager: None,
         }
     }
 }
@@ -268,6 +273,10 @@ __EXCLUDED_PATHS__
 tracking_depth = 1
 
 auto_prune = true
+
+# Package manager: "auto" (from /etc/os-release, then installed binaries),
+# or one of "pacman", "portage", "dpkg", "rpm", "xbps", "apk"
+package_manager = "auto"
 
 # Directories to monitor
 # Use [[monitored_dirs]] for per-directory depth, or simple strings for global depth
