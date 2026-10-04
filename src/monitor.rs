@@ -12,6 +12,7 @@ mod monitor_skel {
 }
 
 use monitor_skel::*;
+use crate::sources::Resolved;
 
 const MAX_PATTERNS: usize = 16;
 const PATTERN_LEN: usize = 64;
@@ -58,6 +59,8 @@ pub struct PackageInfo {
     pub package: String,
     pub process: String,
     pub via_parent: bool,
+    /// Binary path backing the package, for sources that need it to detect removal
+    pub path: Option<String>,
 }
 
 /// Interpreters whose own package says nothing about which program is running.
@@ -108,28 +111,60 @@ fn get_script_path(pid: u32) -> Option<String> {
     script_from_argv(&args, cwd.as_deref())
 }
 
-/// Resolve the package for a single process: the script it runs if its exe
-/// is an interpreter and the script is packaged, otherwise the exe itself.
-fn package_for_pid(pid: u32, pm: &crate::pkgmgr::PkgMgr, cache: &PackageCache) -> Option<String> {
-    let exe = get_exe_path(pid)?;
-    if is_interpreter(&exe) {
-        if let Some(pkg) = get_script_path(pid).and_then(|s| query_owner_cached(&s, pm, cache)) {
-            return Some(pkg);
-        }
+fn resolve_path(path: &str, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageCache) -> Option<Resolved> {
+    if let Some(r) = crate::sources::path_package(path) {
+        return Some(r);
     }
-    query_owner_cached(&exe, pm, cache)
+    let package = query_owner_cached(path, pm?, cache)?;
+    Some(Resolved { package, path: None })
 }
 
-fn get_package_for_pid_tree(pid: u32, comm: &str, pm: &crate::pkgmgr::PkgMgr, cache: &PackageCache) -> PackageInfo {
+/// Resolve the package for a single process: its sandbox if it runs in one,
+/// then the script it runs if its exe is an interpreter and the script is
+/// packaged, otherwise the exe itself.
+fn package_for_pid(pid: u32, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageCache) -> Option<Resolved> {
+    let exe = get_exe_path(pid)?;
+    if let Some(r) = crate::sources::sandbox_package(pid, &exe) {
+        return Some(r);
+    }
+    if is_interpreter(&exe) {
+        if let Some(r) = get_script_path(pid).and_then(|s| resolve_path(&s, pm, cache)) {
+            return Some(r);
+        }
+    }
+    resolve_path(&exe, pm, cache)
+}
+
+/// Fallback for an unresolved process tree: the first process (starting
+/// from `pid`) whose exe, or interpreted script, lives under $HOME.
+fn local_package_for_tree(pid: u32, home: &std::path::Path) -> Option<Resolved> {
+    let mut current = pid;
+    for _ in 0..=10 {
+        if let Some(exe) = get_exe_path(current) {
+            let target = if is_interpreter(&exe) { get_script_path(current) } else { Some(exe) };
+            if let Some(r) = target.and_then(|t| crate::sources::local_package(&t, home)) {
+                return Some(r);
+            }
+        }
+        current = match get_ppid(current) {
+            Some(p) if p > 1 => p,
+            _ => break,
+        };
+    }
+    None
+}
+
+fn get_package_for_pid_tree(pid: u32, comm: &str, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageCache) -> PackageInfo {
     let mut current_pid = pid;
     let mut depth = 0;
     const MAX_DEPTH: u32 = 10;
 
-    if let Some(pkg) = package_for_pid(pid, pm, cache) {
+    if let Some(r) = package_for_pid(pid, pm, cache) {
         return PackageInfo {
-            package: pkg,
+            package: r.package,
             process: comm.to_string(),
             via_parent: false,
+            path: r.path,
         };
     }
 
@@ -139,12 +174,13 @@ fn get_package_for_pid_tree(pid: u32, comm: &str, pm: &crate::pkgmgr::PkgMgr, ca
             _ => break,
         };
 
-        if let Some(pkg) = package_for_pid(ppid, pm, cache) {
+        if let Some(r) = package_for_pid(ppid, pm, cache) {
             let parent_comm = get_comm(ppid).unwrap_or_else(|| "unknown".to_string());
             return PackageInfo {
-                package: pkg,
+                package: r.package,
                 process: parent_comm,
                 via_parent: true,
+                path: r.path,
             };
         }
 
@@ -156,6 +192,7 @@ fn get_package_for_pid_tree(pid: u32, comm: &str, pm: &crate::pkgmgr::PkgMgr, ca
         package: "unknown".to_string(),
         process: comm.to_string(),
         via_parent: false,
+        path: None,
     }
 }
 
@@ -270,10 +307,13 @@ fn build_kernel_patterns(home: &std::path::Path, monitored_dirs: &[crate::config
 pub fn run_monitor() -> Result<()> {
     let config = crate::config::Config::load()?;
 
-    let pm = crate::pkgmgr::PkgMgr::resolve(&config)?;
+    let pm = crate::pkgmgr::PkgMgr::resolve_optional(&config)?;
 
     println!("HDAS Monitor starting...");
-    println!("Package manager: {}", pm.name());
+    match &pm {
+        Some(pm) => println!("Package manager: {}", pm.name()),
+        None => println!("Package manager: none (Nix/Guix store attribution only)"),
+    }
     print!("Monitored directories: ");
     for (i, dir) in config.monitored_dirs.iter().enumerate() {
         if i > 0 {
@@ -338,11 +378,8 @@ pub fn run_monitor() -> Result<()> {
         .iter()
         .cloned()
         .collect();
-    let ignored_packages: std::collections::HashSet<String> = config
-        .ignored_packages
-        .iter()
-        .cloned()
-        .collect();
+    let ignored_packages = config.ignored_packages.clone();
+    let recorded_paths: RefCell<HashMap<String, String>> = RefCell::new(db.get_package_paths().unwrap_or_default());
 
     let package_cache: PackageCache = RefCell::new(HashMap::new());
     let monitor_pid = std::process::id();
@@ -427,16 +464,37 @@ pub fn run_monitor() -> Result<()> {
             }
 
             // Only now do the expensive package resolution
-            let mut pkg_info = get_package_for_pid_tree(event.pid, comm, &pm, &package_cache);
+            let mut pkg_info = get_package_for_pid_tree(event.pid, comm, pm.as_ref(), &package_cache);
 
-            if pm.is_self_package(&pkg_info.package) || pkg_info.package == "unknown" {
-                if let Some(owner) = query_owner_cached(&full_path_str, &pm, &package_cache) {
-                    pkg_info.package = owner;
+            if let Some(pm) = &pm {
+                if pm.is_self_package(&pkg_info.package) || pkg_info.package == "unknown" {
+                    if let Some(owner) = query_owner_cached(&full_path_str, pm, &package_cache) {
+                        pkg_info.package = owner;
+                    }
                 }
             }
 
-            if ignored_packages.contains(&pkg_info.package) {
+            if pkg_info.package == "unknown" {
+                if let Some(r) = local_package_for_tree(event.pid, &home) {
+                    pkg_info.package = r.package;
+                    pkg_info.path = r.path;
+                }
+            }
+
+            if ignored_packages.iter().any(|p| crate::config::package_matches(p, &pkg_info.package)) {
                 return;
+            }
+
+            if let Some(bin) = &pkg_info.path {
+                let changed = recorded_paths.borrow().get(&pkg_info.package) != Some(bin);
+                if changed {
+                    match db.record_package_path(&pkg_info.package, bin) {
+                        Ok(()) => {
+                            recorded_paths.borrow_mut().insert(pkg_info.package.clone(), bin.clone());
+                        }
+                        Err(e) => eprintln!("DB error: {}", e),
+                    }
+                }
             }
 
             let is_ignored_proc = ignored_processes.contains(&pkg_info.process);
@@ -633,5 +691,19 @@ mod tests {
         assert_eq!(script_from_argv(&argv(&["python3", "missing.py"]), Some(&dir)), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sandbox_data_dirs() {
+        let home = Path::new("/home/u");
+        let d = vec![MonitoredDir::new(".var/app"), MonitoredDir::new("snap")];
+        assert_eq!(
+            get_tracked_path("/home/u/.var/app/org.mozilla.firefox/cache/x", home, &d, 1),
+            Some("/home/u/.var/app/org.mozilla.firefox".to_string())
+        );
+        assert_eq!(
+            get_tracked_path("/home/u/snap/firefox/common/.mozilla/x", home, &d, 1),
+            Some("/home/u/snap/firefox".to_string())
+        );
     }
 }

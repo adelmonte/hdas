@@ -18,6 +18,7 @@ HDAS attaches eBPF programs to the kernel's `openat` and `openat2` syscalls to t
 - **Process tree walking** — Attributes files from child processes (browser threads, worker pools) to their parent package
 - **Creator vs accessor tracking** — Distinguishes which package *created* a file from which *last accessed* it
 - **Multi-distro support** — Auto-detects pacman, portage, dpkg, rpm, xbps, and apk at runtime
+- **Beyond the package manager** — Attributes Flatpak, Snap, Nix, Guix, AppImage, and home-directory binaries (`flatpak:org.mozilla.firefox`, `nix:hello`, `local:rg`); runs on NixOS and Guix System with no native package manager
 - **Configurable directories** — Monitor home dotdirs and absolute paths like `/etc/` with per-directory depth settings
 - **Orphan detection** — Find files from packages that are no longer installed
 - **Safe cleanup** — Delete files by package with dry-run and confirmation prompts, including symlink-aware deletion
@@ -29,7 +30,7 @@ HDAS attaches eBPF programs to the kernel's `openat` and `openat2` syscalls to t
 ## Requirements
 
 - Linux kernel 5.8+ with eBPF support
-- A supported package manager: pacman, portage, dpkg, rpm, xbps, or apk
+- A supported package manager (pacman, portage, dpkg, rpm, xbps, or apk), or a Nix/Guix store
 - `clang` and `libbpf` for building
 - Root privileges for monitoring
 
@@ -200,7 +201,8 @@ ignored_processes = [
 ]
 
 # Packages to skip entirely — events are never recorded, and
-# existing records are retroactively pruned from the database
+# existing records are retroactively pruned from the database.
+# A trailing '*' matches by prefix, e.g. "flatpak:*" or "local:*"
 ignored_packages = []
 
 # Paths to exclude from monitoring even if under a monitored_dir
@@ -359,6 +361,23 @@ When a file access event is received, HDAS determines the responsible package by
 
 The package manager is auto-detected at startup (pacman, portage, dpkg, rpm, xbps, or apk) from `ID`/`ID_LIKE` in `/etc/os-release`, falling back to whichever manager binary is installed. Set `package_manager` in the config to override it; `hdas status` shows which one is in use.
 
+### Software outside the package manager
+
+Before asking the package manager, HDAS checks whether the process belongs to a source it can identify directly. These packages get a prefix so they never collide with native names:
+
+| Source | Detected via | Package name | Counted as orphaned when |
+|---|---|---|---|
+| Flatpak | `/proc/<pid>/root/.flatpak-info` | `flatpak:<app id>` | the app dir is gone from `/var/lib/flatpak/app` and `~/.local/share/flatpak/app` |
+| Snap | `snap.<name>.*` cgroup, or exe under `/snap/<name>/` | `snap:<name>` | `/snap/<name>` is gone |
+| Nix | exe under `/nix/store/<hash>-<name>-<ver>/` | `nix:<name>` | it is unreachable from the system, user, and home-manager profiles (`nix-store -qR`) |
+| Guix | exe under `/gnu/store/` | `guix:<name>` | it is unreachable from the system and user profiles (`guix gc -R`) |
+| AppImage | `$APPIMAGE` of a process running from a `.mount_*` dir | `appimage:<name>` (version and arch stripped) | the last-seen `.AppImage` file is gone |
+| Home binaries | exe or script under `$HOME`, when nothing else in the process tree resolved | `local:<binary>` | the binary is gone |
+
+A package is only reported as orphaned when its source positively says it is gone. If the tool or install directory it needs isn't present, it is treated as installed, so `clean-orphans` never deletes on a guess.
+
+Flatpak and Snap apps keep their data in `~/.var/app/<id>` and `~/snap/<name>`. New configs monitor these automatically when they exist; `hdas config validate` warns if an older config is missing them.
+
 **Example:** Firefox opens `~/.cache/mozilla/cookies.sqlite`
 ```
 /proc/1234/exe → /usr/lib/firefox/firefox
@@ -405,6 +424,13 @@ CREATE TABLE files (
     last_accessed_by_process TEXT,
     last_accessed_at INTEGER
 );
+
+-- Binary paths for AppImage and local:* packages, used to detect removal
+CREATE TABLE package_paths (
+    package TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    seen_at INTEGER
+);
 ```
 
 Existing databases from older versions are migrated automatically on first open.
@@ -412,7 +438,7 @@ Existing databases from older versions are migrated automatically on first open.
 ## Limitations
 
 - **Monitoring must be running** — Only tracks files accessed while the monitor is active
-- **Some "unknown" attributions** — Processes not in the package manager's database (AUR binaries, scripts in `~/.local/bin`, etc.) show as "unknown"
+- **Some "unknown" attributions** — Binaries outside both the package manager and `$HOME` (e.g. hand-installed files in `/opt` or `/usr/local`) show as "unknown"
 - **No retroactive attribution** — Files created before monitoring started won't be attributed
 
 ## Project Structure
@@ -426,7 +452,8 @@ hdas/
 │   ├── query.rs     # Query commands, JSON/colored output
 │   ├── cleanup.rs   # File deletion, symlink handling
 │   ├── config.rs    # Configuration loading and defaults
-│   └── pkgmgr.rs    # Package manager abstraction (pacman, portage, dpkg, rpm, xbps, apk)
+│   ├── pkgmgr.rs    # Package manager abstraction (pacman, portage, dpkg, rpm, xbps, apk)
+│   └── sources.rs   # Flatpak, Snap, Nix, Guix, AppImage, and local binary attribution
 ├── bpf/
 │   └── monitor.bpf.c  # eBPF kernel program
 ├── build.rs         # Compiles eBPF code at build time

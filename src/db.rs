@@ -89,9 +89,9 @@ impl Database {
                     .is_ok();
 
                 if has_new_schema {
-                    // Already on current schema — just stamp it
+                    // Already on the v1 schema — just stamp it
                     conn.execute("PRAGMA user_version = 1", [])?;
-                    return Ok(());
+                    return Self::migrate(conn);
                 }
 
                 let old_table_exists = conn
@@ -147,8 +147,21 @@ impl Database {
                     )?;
                 }
                 conn.execute("PRAGMA user_version = 1", [])?;
+                return Self::migrate(conn);
             }
-            1 => {} // current version
+            1 => {
+                // Binary paths for packages whose installed state can only be
+                // checked on disk (AppImage, local binaries)
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS package_paths (
+                        package TEXT PRIMARY KEY,
+                        path TEXT NOT NULL,
+                        seen_at INTEGER
+                    );
+                    PRAGMA user_version = 2;"
+                )?;
+            }
+            2 => {} // current version
             v => return Err(anyhow::anyhow!("Unknown database schema version: {}", v)),
         }
 
@@ -377,10 +390,12 @@ impl Database {
     }
 
     pub fn get_orphans(&self) -> Result<Vec<String>> {
-        let pm = crate::pkgmgr::PkgMgr::resolve(&crate::config::Config::load()?)?;
-
-        let installed = pm.list_installed()
-            .map_err(|e| anyhow::anyhow!("Failed to list installed packages via {}: {}", pm.name(), e))?;
+        let config = crate::config::Config::load()?;
+        let installed = match crate::pkgmgr::PkgMgr::resolve_optional(&config)? {
+            Some(pm) => Some(pm.list_installed()
+                .map_err(|e| anyhow::anyhow!("Failed to list installed packages via {}: {}", pm.name(), e))?),
+            None => None,
+        };
 
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT created_by_package FROM files WHERE created_by_package != 'unknown'"
@@ -389,9 +404,38 @@ impl Database {
         let tracked: Vec<String> = stmt.query_map([], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let paths = self.get_package_paths()?;
+        let (home, uid, _) = get_user_info();
+        let user = uid
+            .and_then(|u| User::from_uid(nix::unistd::Uid::from_raw(u)).ok().flatten())
+            .map(|u| u.name)
+            .or_else(|| std::env::var("USER").ok());
+        let check = crate::sources::InstalledCheck::new(&home, user, &paths);
+
+        // Only a source that positively reports a package gone may mark it
+        // orphaned; clean-orphans deletes whatever this returns.
         Ok(tracked.into_iter()
-            .filter(|p| !installed.contains(p))
+            .filter(|p| match crate::sources::Source::parse(p) {
+                Some(_) => check.is_installed(p) == Some(false),
+                None => installed.as_ref().is_some_and(|set| !set.contains(p)),
+            })
             .collect())
+    }
+
+    pub fn record_package_path(&self, package: &str, path: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO package_paths (package, path, seen_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(package) DO UPDATE SET path = excluded.path, seen_at = excluded.seen_at",
+            params![package, path, chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_package_paths(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT package, path FROM package_paths")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
     }
 
     /// Get all file records for a list of packages (used by recheck).
@@ -433,14 +477,18 @@ impl Database {
         Ok(())
     }
 
+    /// Entries ending in '*' match by prefix ("flatpak:*").
     pub fn prune_ignored_packages(&self, ignored_packages: &[String]) -> Result<usize> {
-        if ignored_packages.is_empty() {
-            return Ok(0);
+        let mut pruned = 0;
+        for pattern in ignored_packages {
+            pruned += match pattern.strip_suffix('*') {
+                Some(prefix) => self.conn.execute(
+                    "DELETE FROM files WHERE substr(created_by_package, 1, length(?1)) = ?1",
+                    [prefix],
+                )?,
+                None => self.conn.execute("DELETE FROM files WHERE created_by_package = ?1", [pattern])?,
+            };
         }
-        let placeholders: Vec<String> = (1..=ignored_packages.len()).map(|i| format!("?{}", i)).collect();
-        let sql = format!("DELETE FROM files WHERE created_by_package IN ({})", placeholders.join(", "));
-        let params: Vec<&dyn rusqlite::ToSql> = ignored_packages.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-        let pruned = self.conn.prepare(&sql)?.execute(params.as_slice())?;
         Ok(pruned)
     }
 

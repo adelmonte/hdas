@@ -34,6 +34,26 @@ impl PkgMgr {
         }
     }
 
+    /// Like resolve, but a system with no native manager is not an error
+    /// when Nix or Guix can attribute everything (NixOS, Guix System).
+    pub fn resolve_optional(config: &crate::config::Config) -> anyhow::Result<Option<Self>> {
+        match Self::resolve(config) {
+            Ok(pm) => Ok(Some(pm)),
+            Err(_) if config.package_manager.is_none() || config.package_manager.as_deref() == Some("auto") => {
+                if Self::has_store() {
+                    Ok(None)
+                } else {
+                    Self::resolve(config).map(Some)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn has_store() -> bool {
+        std::path::Path::new("/nix/store").is_dir() || std::path::Path::new("/gnu/store").is_dir()
+    }
+
     pub const ALL_NAMES: &'static [&'static str] = &["pacman", "portage", "dpkg", "rpm", "xbps", "apk"];
 
     pub fn from_name(name: &str) -> Option<Self> {

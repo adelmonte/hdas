@@ -7,6 +7,7 @@ mod db;
 mod monitor;
 mod pkgmgr;
 mod query;
+mod sources;
 
 /// Home Directory Attribution System - track which packages create files in your home directory
 #[derive(Parser)]

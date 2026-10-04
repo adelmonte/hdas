@@ -70,11 +70,30 @@ pub struct Config {
 }
 
 fn default_monitored_dirs() -> Vec<MonitoredDir> {
-    vec![
+    let mut dirs = vec![
         MonitoredDir::new(".cache"),
         MonitoredDir::new(".local"),
         MonitoredDir::new(".config"),
-    ]
+    ];
+    dirs.extend(SANDBOX_DATA_DIRS.iter().filter(|d| sandbox_dir_exists(d)).map(|d| MonitoredDir::new(d)));
+    dirs
+}
+
+/// Per-app data roots for Flatpak (~/.var/app/<id>) and Snap (~/snap/<name>).
+/// Monitored by default only when present, since each costs kernel filter slots.
+pub const SANDBOX_DATA_DIRS: &[&str] = &[".var/app", "snap"];
+
+pub fn sandbox_dir_exists(dir: &str) -> bool {
+    crate::db::get_user_home().join(dir).is_dir()
+}
+
+/// Whether a package matches an ignored_packages entry; entries ending in
+/// '*' match by prefix ("flatpak:*").
+pub fn package_matches(pattern: &str, package: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => package.starts_with(prefix),
+        None => pattern == package,
+    }
 }
 
 fn default_ignored_processes() -> Vec<String> {
@@ -258,7 +277,8 @@ ignored_processes = [
     "bash", "zsh", "fish",
 ]
 
-# Packages to skip entirely (noisy apps like browsers)
+# Packages to skip entirely (noisy apps like browsers). A trailing '*'
+# matches by prefix, e.g. "flatpak:*" or "local:*"
 ignored_packages = []
 
 # Paths to exclude from monitoring even if under a monitored_dir.
@@ -296,10 +316,17 @@ path = ".local"
 
 [[monitored_dirs]]
 path = ".config"
-
+__SANDBOX_DIRS__
 # [[monitored_dirs]]
 # path = "/etc/"
 # depth = 0
 "#;
-    template.replace("__EXCLUDED_PATHS__", &excluded_block)
+    let mut sandbox_block = String::new();
+    for dir in SANDBOX_DATA_DIRS.iter().filter(|d| sandbox_dir_exists(d)) {
+        sandbox_block.push_str(&format!("\n[[monitored_dirs]]\npath = \"{}\"\n", dir));
+    }
+
+    template
+        .replace("__EXCLUDED_PATHS__", &excluded_block)
+        .replace("__SANDBOX_DIRS__", &sandbox_block)
 }

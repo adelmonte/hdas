@@ -448,8 +448,19 @@ pub fn validate_config(json: bool) -> Result<()> {
         }
     }
 
-    if let Err(e) = crate::pkgmgr::PkgMgr::resolve(&config) {
+    if let Err(e) = crate::pkgmgr::PkgMgr::resolve_optional(&config) {
         errors.push(e.to_string());
+    }
+
+    // Sandboxed apps keep their data in their own roots, outside the defaults
+    for dir in crate::config::SANDBOX_DATA_DIRS {
+        let monitored = config.monitored_dirs.iter().any(|d| d.path.trim_matches('/') == *dir);
+        if !monitored && crate::config::sandbox_dir_exists(dir) {
+            warnings.push(format!(
+                "~/{} exists but is not monitored; add [[monitored_dirs]] path = \"{}\" to track Flatpak/Snap app data",
+                dir, dir
+            ));
+        }
     }
 
     // Check tracking depth
@@ -590,7 +601,11 @@ pub fn show_status(json: bool) -> Result<()> {
     };
 
     let last_event_str = last_event.map(|ts| format_time(ts));
-    let package_manager = crate::pkgmgr::PkgMgr::resolve(&config).ok().map(|pm| pm.name().to_string());
+    let package_manager = match crate::pkgmgr::PkgMgr::resolve_optional(&config) {
+        Ok(Some(pm)) => Some(pm.name().to_string()),
+        Ok(None) => Some("none (Nix/Guix store only)".to_string()),
+        Err(_) => None,
+    };
 
     let dirs: Vec<String> = config.monitored_dirs.iter().map(|d| {
         match d.depth {
@@ -803,7 +818,7 @@ fn find_matching_dir(
 /// Re-check orphan files against the package manager and fix misattributions.
 /// Returns (reassigned, removed) counts.
 fn recheck_orphans(db: &crate::db::Database) -> Result<(Vec<(String, String, String)>, usize)> {
-    let pm = crate::pkgmgr::PkgMgr::resolve(&Config::load()?)?;
+    let pm = crate::pkgmgr::PkgMgr::resolve_optional(&Config::load()?)?;
 
     let orphans = db.get_orphans()?;
     if orphans.is_empty() {
@@ -822,6 +837,11 @@ fn recheck_orphans(db: &crate::db::Database) -> Result<(Vec<(String, String, Str
             removed += 1;
             continue;
         }
+        // Files from Flatpak, Nix etc. are never owned by the native package
+        // manager, so asking it would just relabel real orphans as unknown
+        let Some(pm) = pm.as_ref().filter(|_| crate::sources::Source::parse(&record.created_by_package).is_none()) else {
+            continue;
+        };
         if let Some(owner) = pm.query_owner(&record.path) {
             if owner != record.created_by_package {
                 db.reassign_file(&record.path, &owner)?;

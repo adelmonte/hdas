@@ -4,7 +4,7 @@ todo.txt
 
 # makepkg artifacts
 pkg/
-src/
+*/src/
 *.tar.gz
 *.log
 
