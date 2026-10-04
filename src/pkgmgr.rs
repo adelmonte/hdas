@@ -33,16 +33,9 @@ impl PkgMgr {
     pub fn manager_package_names(&self) -> &[&str] {
         match self {
             Self::Pacman => &["pacman"],
-            Self::Portage => &[
-                // emerge is python running portage scripts: the process exe
-                // resolves through the python-exec wrapper to dev-lang/python*,
-                // not sys-apps/portage. All three count as "the package
-                // manager writing files" so installs fall back to attributing
-                // by the file's own owner.
-                "sys-apps/portage",
-                "dev-lang/python-exec",
-                "dev-lang/python",
-            ],
+            // emerge runs under python; interpreter-aware attribution in the
+            // monitor resolves it to its script, which sys-apps/portage owns
+            Self::Portage => &["sys-apps/portage"],
             Self::Dpkg   => &["dpkg", "apt"],
             Self::Rpm    => &["rpm", "dnf", "yum"],
             Self::Xbps   => &["xbps-install"],
@@ -288,9 +281,10 @@ fn strip_package_version(pkg_ver: &str) -> String {
 /// Scan the VDB (/var/db/pkg/<category>/<package-version>/CONTENTS) for the
 /// package owning a path. Last-resort fallback when no portage helper tools
 /// are installed: slower than qfile (no cache), but dependency-free and
-/// works unprivileged. CONTENTS lines: "obj <path> <md5> <mtime>",
-/// "dir <path>", "sym <path> -> <target> <mtime>".
+/// works unprivileged. A file or symlink entry wins over a "dir" entry, since
+/// directories like /usr/bin are listed by many packages.
 fn find_owner_in_vdb(vdb: &std::path::Path, path: &str) -> Option<String> {
+    let mut dir_owner = None;
     let cats = std::fs::read_dir(vdb).ok()?;
     for cat in cats.flatten() {
         let Ok(pkgs) = std::fs::read_dir(cat.path()) else { continue };
@@ -304,16 +298,36 @@ fn find_owner_in_vdb(vdb: &std::path::Path, path: &str) -> Option<String> {
             };
             let pkg_ver = pkg.file_name().to_string_lossy().into_owned();
             for line in contents.lines() {
-                let rest = ["obj ", "dir ", "sym "].iter().find_map(|p| line.strip_prefix(p));
-                let Some(rest) = rest else { continue };
-                let Some(file) = rest.split_whitespace().next() else { continue };
-                if file == path {
-                    return Some(format!("{}/{}", cat_name, strip_package_version(&pkg_ver)));
+                match parse_contents_line(line) {
+                    Some((file, is_dir)) if file == path => {
+                        let name = format!("{}/{}", cat_name, strip_package_version(&pkg_ver));
+                        if !is_dir {
+                            return Some(name);
+                        }
+                        dir_owner.get_or_insert(name);
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    None
+    dir_owner
+}
+
+/// Parse one CONTENTS line into (path, is_dir). Formats:
+/// "obj <path> <md5> <mtime>", "sym <path> -> <target> <mtime>", "dir <path>".
+/// Paths may contain spaces, so the trailing fields are stripped from the right.
+fn parse_contents_line(line: &str) -> Option<(&str, bool)> {
+    if let Some(rest) = line.strip_prefix("obj ") {
+        let (rest, _mtime) = rest.rsplit_once(' ')?;
+        let (file, _md5) = rest.rsplit_once(' ')?;
+        Some((file, false))
+    } else if let Some(rest) = line.strip_prefix("sym ") {
+        let (file, _target) = rest.split_once(" -> ")?;
+        Some((file, false))
+    } else {
+        line.strip_prefix("dir ").map(|file| (file, true))
+    }
 }
 
 fn which(name: &str) -> bool {
@@ -332,7 +346,7 @@ fn which(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_owner_in_vdb, strip_package_version};
+    use super::{find_owner_in_vdb, parse_contents_line, strip_package_version};
 
     #[test]
     fn strips_version_suffix() {
@@ -359,6 +373,43 @@ mod tests {
             strip_package_version("sys-apps/portage"),
             "sys-apps/portage"
         );
+    }
+
+    #[test]
+    fn strips_apk_versions() {
+        assert_eq!(strip_package_version("py3-foo-1.2-r0"), "py3-foo");
+        assert_eq!(strip_package_version("lib-2fa-1.0.3-r1"), "lib-2fa");
+        assert_eq!(strip_package_version("musl-1.2.5-r0"), "musl");
+    }
+
+    #[test]
+    fn parses_contents_with_spaces() {
+        assert_eq!(
+            parse_contents_line("obj /usr/share/a b/c d41d8cd98f00b204e9800998ecf8427e 1787128254"),
+            Some(("/usr/share/a b/c", false))
+        );
+        assert_eq!(
+            parse_contents_line("sym /usr/share/x y -> ../z w 1787128217"),
+            Some(("/usr/share/x y", false))
+        );
+        assert_eq!(parse_contents_line("dir /usr/share/a b"), Some(("/usr/share/a b", true)));
+        assert_eq!(parse_contents_line("dev /dev/null"), None);
+    }
+
+    #[test]
+    fn vdb_file_entry_beats_dir_entry() {
+        let dir = std::env::temp_dir().join(format!("hdas-vdb-dir-test-{}", std::process::id()));
+        let a = dir.join("app-misc").join("aaa-1.0");
+        let b = dir.join("app-misc").join("bbb-1.0");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("CONTENTS"), "dir /etc/thing\n").unwrap();
+        std::fs::write(b.join("CONTENTS"), "dir /etc\nobj /etc/thing 00 1\n").unwrap();
+
+        assert_eq!(find_owner_in_vdb(&dir, "/etc/thing").as_deref(), Some("app-misc/bbb"));
+        assert!(find_owner_in_vdb(&dir, "/etc").is_some());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
