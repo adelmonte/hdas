@@ -5,19 +5,15 @@ After=local-fs.target
 
 [Service]
 Type=simple
-# The data dir must exist before the sandbox below can bind it read-write;
-# the "+" prefix runs this outside the sandbox so first start works.
-ExecStartPre=+/bin/sh -c 'install -d -o %i -g "$(id -gn %i)" /home/%i/.local/share/hdas'
-ExecStart=/usr/bin/hdas monitor
-Environment="SUDO_USER=%i"
+ExecStart=/usr/bin/hdas monitor --user %i
 Restart=on-failure
 RestartSec=5
 
-# Security hardening
+# Security hardening. ProtectSystem=full keeps /usr, /boot and /etc
+# read-only; the monitor creates its database dir in the user's home
+# itself, wherever that home lives (/home, /var/home, ...).
 PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=-/home/%i/.local/share/hdas
+ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target

@@ -122,7 +122,14 @@ enum Commands {
     // ── Administration ───────────────────────────────────────
 
     /// Start the eBPF monitor daemon (requires root)
-    Monitor,
+    Monitor {
+        /// User whose home directory to monitor (default: $HDAS_USER, then $SUDO_USER)
+        #[arg(long)]
+        user: Option<String>,
+        /// Don't print a line per recorded event (for services logging to a file)
+        #[arg(long, short)]
+        quiet: bool,
+    },
     /// Manage configuration
     Config {
         #[command(subcommand)]
@@ -170,12 +177,15 @@ fn main() -> Result<()> {
     let json = cli.json;
 
     match cli.command {
-        Commands::Monitor => {
+        Commands::Monitor { user, quiet } => {
             if !nix::unistd::Uid::effective().is_root() {
                 eprintln!("Monitor requires root privileges. Run with sudo.");
                 std::process::exit(1);
             }
-            monitor::run_monitor()?;
+            if let Some(user) = user {
+                std::env::set_var("HDAS_USER", user);
+            }
+            monitor::run_monitor(quiet)?;
         }
         Commands::List => query::list_all(json)?,
         Commands::Query { pattern } => query::query_file(&pattern, json)?,

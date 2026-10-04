@@ -1,0 +1,5 @@
+#!/bin/sh
+# HDAS monitor (s6-rc longrun). Set HDAS_USER in /etc/default/hdas
+[ -r /etc/default/hdas ] && . /etc/default/hdas
+exec 2>&1
+exec /usr/bin/hdas monitor --user "${HDAS_USER:?set HDAS_USER in /etc/default/hdas}"

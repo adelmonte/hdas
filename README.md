@@ -48,19 +48,26 @@ yay -S hdas-git
 
 ### Building from source
 
-```bash
-# Install build dependencies (example for Arch)
-sudo pacman -S clang libbpf rust
+Install build dependencies (Rust via your distro or [rustup](https://rustup.rs)):
 
-# Clone and build
+| Distro | Command |
+|---|---|
+| Arch | `sudo pacman -S clang libbpf rust` |
+| Debian / Ubuntu | `sudo apt install clang libbpf-dev pkg-config` |
+| Fedora | `sudo dnf install clang libbpf-devel` |
+| openSUSE | `sudo zypper install clang libbpf-devel` |
+| Gentoo | `sudo emerge dev-libs/libbpf llvm-core/clang` |
+| Void | `sudo xbps-install clang libbpf-devel` |
+| Alpine | `sudo apk add clang libbpf-dev linux-headers` |
+
+```bash
 git clone https://github.com/adelmonte/hdas.git
 cd hdas
 cargo build --release
-
-# Install binary and service
 sudo install -Dm755 target/release/hdas /usr/bin/hdas
-sudo install -Dm644 hdas@.service /usr/lib/systemd/system/hdas@.service
 ```
+
+Then install the service for your init system (below).
 
 ### Shell completions and man page
 
@@ -76,15 +83,53 @@ hdas man-page > /usr/share/man/man1/hdas.1
 
 ### Running as a service
 
+The monitor runs as root and watches one user's home directory, given by `hdas monitor --user NAME` or the `HDAS_USER` environment variable. Ready-made service files for each init system are in [`init/`](init/); install the one you use. The monitor mounts tracefs itself if the init system hasn't, so no extra mount service is needed.
+
+**systemd**
+
 ```bash
+sudo install -Dm644 hdas@.service /usr/lib/systemd/system/hdas@.service
 sudo systemctl enable --now hdas@YOUR_USERNAME
-
-# Check status
-hdas status
-
-# View logs
-sudo journalctl -u hdas@YOUR_USERNAME -f
+sudo journalctl -u hdas@YOUR_USERNAME -f   # logs
 ```
+
+**dinit**
+
+```bash
+sudo install -Dm644 init/dinit/hdas /etc/dinit.d/hdas
+sudo install -Dm644 init/hdas.default /etc/default/hdas   # then set HDAS_USER
+sudo dinitctl enable hdas
+sudo dinitctl catlog hdas   # logs
+```
+
+**OpenRC** (Gentoo, Alpine, Artix)
+
+```bash
+sudo install -Dm755 init/openrc/hdas /etc/init.d/hdas
+sudo install -Dm644 init/openrc/hdas.confd /etc/conf.d/hdas   # then set HDAS_USER
+sudo rc-update add hdas default
+sudo rc-service hdas start
+# logs: /var/log/hdas.log (events aren't logged individually, via --quiet)
+```
+
+**runit** (Void, Artix)
+
+```bash
+sudo cp -r init/runit/hdas /etc/sv/hdas   # then set HDAS_USER in /etc/sv/hdas/conf
+sudo ln -s /etc/sv/hdas /var/service/      # Artix: /run/runit/service/
+# logs: /var/log/hdas/current
+```
+
+**s6-rc** (Artix)
+
+```bash
+sudo cp -r init/s6/hdas /etc/s6/adminsv/hdas
+sudo install -Dm644 init/hdas.default /etc/default/hdas   # then set HDAS_USER
+sudo touch /etc/s6/adminsv/default/contents.d/hdas
+sudo s6-db-reload && sudo s6-rc -u change hdas
+```
+
+Check it's running with `hdas status`, which works under any init system.
 
 ## Usage
 
@@ -175,8 +220,11 @@ hdas config validate --json
 ### Monitor
 
 ```bash
-# Start the eBPF monitor (requires root)
+# Start the eBPF monitor (requires root); watches the invoking user's home
 sudo hdas monitor
+
+# Watch a specific user, without per-event output (as services do)
+sudo hdas monitor --user alice --quiet
 ```
 
 Output indicators:
@@ -457,7 +505,8 @@ hdas/
 ├── bpf/
 │   └── monitor.bpf.c  # eBPF kernel program
 ├── build.rs         # Compiles eBPF code at build time
-├── hdas@.service    # Systemd service template
+├── hdas@.service    # systemd service template
+├── init/            # dinit, OpenRC, runit, and s6 services
 └── Cargo.toml
 ```
 

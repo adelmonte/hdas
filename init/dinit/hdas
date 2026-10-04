@@ -1,0 +1,9 @@
+# HDAS monitor. Set HDAS_USER in /etc/default/hdas, then: dinitctl enable hdas
+# Output is kept in an in-memory buffer; view it with: dinitctl catlog hdas
+type            = process
+command         = /usr/bin/hdas monitor
+env-file        = /etc/default/hdas
+restart         = true
+smooth-recovery = true
+log-type        = buffer
+depends-on      = local.target

@@ -1,0 +1,2 @@
+# User whose home directory hdas monitors. Read by the dinit and s6 services.
+HDAS_USER=

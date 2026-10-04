@@ -304,12 +304,39 @@ fn build_kernel_patterns(home: &std::path::Path, monitored_dirs: &[crate::config
     patterns
 }
 
-pub fn run_monitor() -> Result<()> {
+/// Tracepoint attachment needs tracefs. systemd mounts it at boot, but
+/// other init systems often don't, so mount it if no instance is visible.
+fn ensure_tracefs() {
+    let mounted = ["/sys/kernel/tracing/events", "/sys/kernel/debug/tracing/events"]
+        .iter()
+        .any(|p| std::path::Path::new(p).is_dir());
+    if mounted {
+        return;
+    }
+    match nix::mount::mount(
+        Some("tracefs"),
+        "/sys/kernel/tracing",
+        Some("tracefs"),
+        nix::mount::MsFlags::empty(),
+        None::<&str>,
+    ) {
+        Ok(()) => println!("Mounted tracefs at /sys/kernel/tracing"),
+        Err(e) => eprintln!("Warning: tracefs is not mounted and mounting it failed: {}", e),
+    }
+}
+
+pub fn run_monitor(quiet: bool) -> Result<()> {
+    let user = crate::db::target_user().ok_or_else(|| {
+        anyhow::anyhow!(
+            "No user to monitor: pass --user <name> or set HDAS_USER (SUDO_USER also works)"
+        )
+    })?;
     let config = crate::config::Config::load()?;
 
     let pm = crate::pkgmgr::PkgMgr::resolve_optional(&config)?;
 
     println!("HDAS Monitor starting...");
+    println!("User: {} ({})", user.name, user.dir.display());
     match &pm {
         Some(pm) => println!("Package manager: {}", pm.name()),
         None => println!("Package manager: none (Nix/Guix store attribution only)"),
@@ -330,6 +357,8 @@ pub fn run_monitor() -> Result<()> {
     println!("Default tracking depth: {}", config.tracking_depth);
     println!("Process tree walking: enabled");
     println!();
+
+    ensure_tracefs();
 
     let skel_builder = MonitorSkelBuilder::default();
     let mut open_object = MaybeUninit::<OpenObject>::uninit();
@@ -361,7 +390,8 @@ pub fn run_monitor() -> Result<()> {
     let _link_openat = skel
         .progs
         .trace_openat
-        .attach_tracepoint("syscalls", "sys_enter_openat")?;
+        .attach_tracepoint("syscalls", "sys_enter_openat")
+        .map_err(|e| anyhow::anyhow!("attaching to sys_enter_openat failed (is tracefs mounted?): {}", e))?;
     let _link_openat2 = skel
         .progs
         .trace_openat2
@@ -527,13 +557,15 @@ pub fn run_monitor() -> Result<()> {
                 String::new()
             };
 
-            println!("[{}] {} ({}){} -> {}",
-                indicator,
-                pkg_info.package,
-                comm,
-                via,
-                tracked_path
-            );
+            if !quiet {
+                println!("[{}] {} ({}){} -> {}",
+                    indicator,
+                    pkg_info.package,
+                    comm,
+                    via,
+                    tracked_path
+                );
+            }
         })
         .lost_cb(|cpu, count| {
             eprintln!("Warning: lost {} event(s) on CPU {}", count, cpu);

@@ -9,13 +9,20 @@ pub struct Database {
     conn: Connection,
 }
 
+/// The user whose home is monitored: HDAS_USER (set by init scripts or
+/// `hdas monitor --user`), then SUDO_USER, then the invoking user.
+pub fn target_user() -> Option<User> {
+    ["HDAS_USER", "SUDO_USER"].iter().find_map(|var| {
+        let name = std::env::var(var).ok().filter(|n| !n.is_empty())?;
+        User::from_name(&name).ok().flatten()
+    })
+}
+
 pub fn get_user_info() -> (PathBuf, Option<u32>, Option<u32>) {
-    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-        if let Ok(Some(user)) = User::from_name(&sudo_user) {
-            let uid = user.uid.as_raw();
-            let gid = user.gid.as_raw();
-            return (user.dir, Some(uid), Some(gid));
-        }
+    if let Some(user) = target_user() {
+        let uid = user.uid.as_raw();
+        let gid = user.gid.as_raw();
+        return (user.dir, Some(uid), Some(gid));
     }
     match dirs::home_dir() {
         Some(home) => (home, None, None),

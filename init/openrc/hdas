@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+# HDAS monitor. Set HDAS_USER in /etc/conf.d/hdas
+
+description="Home Directory Attribution System monitor"
+supervisor=supervise-daemon
+command=/usr/bin/hdas
+command_args="monitor --quiet --user ${HDAS_USER}"
+output_log="/var/log/${RC_SVCNAME}.log"
+error_log="/var/log/${RC_SVCNAME}.log"
+respawn_delay=5
+
+depend() {
+	need localmount
+	after bootmisc
+}
+
+start_pre() {
+	if [ -z "${HDAS_USER}" ]; then
+		eerror "Set HDAS_USER in /etc/conf.d/${RC_SVCNAME}"
+		return 1
+	fi
+}

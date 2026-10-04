@@ -1,0 +1,3 @@
+#!/bin/sh
+mkdir -p /var/log/hdas
+exec svlogd -tt /var/log/hdas

@@ -1,0 +1,5 @@
+#!/bin/sh
+# HDAS monitor. Set HDAS_USER in ./conf
+[ -r ./conf ] && . ./conf
+exec 2>&1
+exec /usr/bin/hdas monitor --user "${HDAS_USER:?set HDAS_USER in conf}"
