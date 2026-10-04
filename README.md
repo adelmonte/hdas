@@ -226,6 +226,10 @@ tracking_depth = 1
 # ignored packages) from DB on queries
 auto_prune = true
 
+# Package manager: "auto" (from /etc/os-release, then installed binaries),
+# or force one of "pacman", "portage", "dpkg", "rpm", "xbps", "apk"
+package_manager = "auto"
+
 # Directories to monitor with per-directory depth settings
 #
 # Depth controls how much of the path is kept after the monitored dir:
@@ -349,10 +353,11 @@ Relative paths are resolved against the opening process's working directory (via
 When a file access event is received, HDAS determines the responsible package by:
 
 1. Reading `/proc/<pid>/exe` to get the executable path
-2. Querying the system package manager to find which package owns that binary
-3. Caching results by binary path so repeated accesses don't re-query
+2. If the executable is an interpreter (python, perl, ruby, node, java, electron, sh, …), reading `/proc/<pid>/cmdline` to find the script it runs and preferring that script's owner — so a packaged Python app is attributed to its own package rather than to `python`
+3. Querying the system package manager to find which package owns that binary
+4. Caching results by binary path so repeated accesses don't re-query
 
-The package manager is auto-detected at startup (pacman, portage, dpkg, rpm, xbps, or apk).
+The package manager is auto-detected at startup (pacman, portage, dpkg, rpm, xbps, or apk) from `ID`/`ID_LIKE` in `/etc/os-release`, falling back to whichever manager binary is installed. Set `package_manager` in the config to override it; `hdas status` shows which one is in use.
 
 **Example:** Firefox opens `~/.cache/mozilla/cookies.sqlite`
 ```

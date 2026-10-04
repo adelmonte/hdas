@@ -60,19 +60,77 @@ pub struct PackageInfo {
     pub via_parent: bool,
 }
 
+/// Interpreters whose own package says nothing about which program is running.
+/// Matched on the exe basename with any trailing version stripped
+/// (python3.12, lua5.4, electron30).
+const INTERPRETERS: &[&str] = &[
+    "python", "pypy", "perl", "ruby", "node", "nodejs", "bun", "deno",
+    "bash", "sh", "dash", "zsh", "ksh", "mksh", "fish",
+    "lua", "luajit", "php", "java", "electron", "gjs", "guile", "tclsh", "wish", "Rscript",
+];
+
+fn is_interpreter(exe: &str) -> bool {
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    INTERPRETERS.contains(&base)
+}
+
+/// Find the script an interpreter is running from its argv: the first
+/// non-option argument. Options that take code inline (-c, -e, -m, --eval)
+/// mean there is no script file. Relative paths are resolved against cwd.
+fn script_from_argv(args: &[String], cwd: Option<&std::path::Path>) -> Option<String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-c" | "-e" | "-m" | "-E" | "--eval" | "--print" | "-p" | "-r" => return None,
+            "-jar" | "--" => return iter.next().and_then(|a| resolve_script(a, cwd)),
+            a if a.starts_with('-') => continue,
+            a => return resolve_script(a, cwd),
+        }
+    }
+    None
+}
+
+fn resolve_script(arg: &str, cwd: Option<&std::path::Path>) -> Option<String> {
+    let path = std::path::Path::new(arg);
+    let full = if path.is_absolute() { path.to_path_buf() } else { cwd?.join(path) };
+    full.is_file().then(|| full.to_string_lossy().into_owned())
+}
+
+fn get_script_path(pid: u32) -> Option<String> {
+    let cmdline = fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
+    let args: Vec<String> = cmdline
+        .split(|&b| b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let cwd = fs::read_link(format!("/proc/{}/cwd", pid)).ok();
+    script_from_argv(&args, cwd.as_deref())
+}
+
+/// Resolve the package for a single process: the script it runs if its exe
+/// is an interpreter and the script is packaged, otherwise the exe itself.
+fn package_for_pid(pid: u32, pm: &crate::pkgmgr::PkgMgr, cache: &PackageCache) -> Option<String> {
+    let exe = get_exe_path(pid)?;
+    if is_interpreter(&exe) {
+        if let Some(pkg) = get_script_path(pid).and_then(|s| query_owner_cached(&s, pm, cache)) {
+            return Some(pkg);
+        }
+    }
+    query_owner_cached(&exe, pm, cache)
+}
+
 fn get_package_for_pid_tree(pid: u32, comm: &str, pm: &crate::pkgmgr::PkgMgr, cache: &PackageCache) -> PackageInfo {
     let mut current_pid = pid;
     let mut depth = 0;
     const MAX_DEPTH: u32 = 10;
 
-    if let Some(exe) = get_exe_path(pid) {
-        if let Some(pkg) = query_owner_cached(&exe, pm, cache) {
-            return PackageInfo {
-                package: pkg,
-                process: comm.to_string(),
-                via_parent: false,
-            };
-        }
+    if let Some(pkg) = package_for_pid(pid, pm, cache) {
+        return PackageInfo {
+            package: pkg,
+            process: comm.to_string(),
+            via_parent: false,
+        };
     }
 
     while depth < MAX_DEPTH {
@@ -81,15 +139,13 @@ fn get_package_for_pid_tree(pid: u32, comm: &str, pm: &crate::pkgmgr::PkgMgr, ca
             _ => break,
         };
 
-        if let Some(exe) = get_exe_path(ppid) {
-            if let Some(pkg) = query_owner_cached(&exe, pm, cache) {
-                let parent_comm = get_comm(ppid).unwrap_or_else(|| "unknown".to_string());
-                return PackageInfo {
-                    package: pkg,
-                    process: parent_comm,
-                    via_parent: true,
-                };
-            }
+        if let Some(pkg) = package_for_pid(ppid, pm, cache) {
+            let parent_comm = get_comm(ppid).unwrap_or_else(|| "unknown".to_string());
+            return PackageInfo {
+                package: pkg,
+                process: parent_comm,
+                via_parent: true,
+            };
         }
 
         current_pid = ppid;
@@ -445,7 +501,7 @@ struct Event {
 
 #[cfg(test)]
 mod tests {
-    use super::get_tracked_path;
+    use super::{get_tracked_path, is_interpreter, script_from_argv};
     use crate::config::MonitoredDir;
     use std::path::Path;
 
@@ -535,5 +591,47 @@ mod tests {
         let home = Path::new("/home/u");
         let d = dirs(&[(".cache", None)]);
         assert_eq!(get_tracked_path("/home/u2/.cache/foo/x", home, &d, 1), None);
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn interpreter_names() {
+        assert!(is_interpreter("/usr/bin/python3.12"));
+        assert!(is_interpreter("/usr/bin/python3"));
+        assert!(is_interpreter("/usr/lib/electron30/electron"));
+        assert!(is_interpreter("/bin/sh"));
+        assert!(!is_interpreter("/usr/lib/firefox/firefox"));
+        assert!(!is_interpreter("/usr/bin/shotwell"));
+    }
+
+    #[test]
+    fn script_detection() {
+        let dir = std::env::temp_dir().join(format!("hdas-argv-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("app.py");
+        std::fs::write(&script, "").unwrap();
+        let script_str = script.to_string_lossy().into_owned();
+
+        assert_eq!(
+            script_from_argv(&argv(&["python3", "-u", &script_str, "--flag"]), None),
+            Some(script_str.clone())
+        );
+        assert_eq!(
+            script_from_argv(&argv(&["python3", "app.py"]), Some(&dir)),
+            Some(script_str.clone())
+        );
+        assert_eq!(
+            script_from_argv(&argv(&["java", "-Xmx1g", "-jar", &script_str]), None),
+            Some(script_str.clone())
+        );
+        assert_eq!(script_from_argv(&argv(&["python3", "-m", "http.server"]), None), None);
+        assert_eq!(script_from_argv(&argv(&["bash", "-c", &script_str]), None), None);
+        assert_eq!(script_from_argv(&argv(&["bash"]), None), None);
+        assert_eq!(script_from_argv(&argv(&["python3", "missing.py"]), Some(&dir)), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
