@@ -17,6 +17,20 @@ use crate::sources::Resolved;
 const MAX_PATTERNS: usize = 16;
 const PATTERN_LEN: usize = 64;
 const AT_FDCWD: i32 = -100;
+
+/// Set by the BPF side for successful mkdir and rename targets
+const EVENT_CREATED: u32 = 1 << 31;
+
+/// Whether an event could create or modify its path. Read-only opens
+/// (file browsers listing directories, previews, `cat`) say nothing about
+/// who created a path, so they never claim one.
+fn open_writes(flags: u32) -> bool {
+    if flags & EVENT_CREATED != 0 {
+        return true;
+    }
+    let flags = flags as i32;
+    flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_CREAT != 0
+}
 // Negative lookups are retried after this long, so a package installed while
 // the monitor is running stops resolving as "unknown" without a restart.
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -397,6 +411,28 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
         .trace_openat2
         .attach_tracepoint("syscalls", "sys_enter_openat2")?;
 
+    // Legacy mkdir and rename syscalls don't exist on every architecture
+    // (arm64 has only the *at forms). Each enter/exit pair attaches together
+    // or not at all, so no event is left waiting for an exit never traced.
+    let create_progs = [
+        ("mkdir", &skel.progs.trace_mkdir, &skel.progs.trace_mkdir_exit),
+        ("mkdirat", &skel.progs.trace_mkdirat, &skel.progs.trace_mkdirat_exit),
+        ("rename", &skel.progs.trace_rename, &skel.progs.trace_rename_exit),
+        ("renameat", &skel.progs.trace_renameat, &skel.progs.trace_renameat_exit),
+        ("renameat2", &skel.progs.trace_renameat2, &skel.progs.trace_renameat2_exit),
+    ];
+    let mut _create_links = Vec::new();
+    for (name, enter, exit) in create_progs {
+        // Exit first: an enter with no exit would strand pending events
+        let attached = exit
+            .attach_tracepoint("syscalls", format!("sys_exit_{}", name))
+            .and_then(|x| Ok((enter.attach_tracepoint("syscalls", format!("sys_enter_{}", name))?, x)));
+        match attached {
+            Ok(links) => _create_links.push(links),
+            Err(_) => println!("Not tracing {} (no tracepoint on this kernel)", name),
+        }
+    }
+
     println!("Monitor running. Press Ctrl+C to stop.");
     println!();
 
@@ -471,9 +507,11 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
                 return;
             }
 
-            // Also skip early if this is an ignored process and the path is already tracked
-            // (even with unknown creator — ignored procs only update last_accessed)
-            if path_exists && ignored_processes.contains(comm) {
+            // Also skip early if this open can't set a creator and the path is
+            // already tracked (even with unknown creator — read-only opens and
+            // ignored procs only update last_accessed)
+            let writes = open_writes(event.flags);
+            if path_exists && (!writes || ignored_processes.contains(comm)) {
                 return;
             }
 
@@ -501,6 +539,16 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
                     if let Some(owner) = query_owner_cached(&full_path_str, pm, &package_cache) {
                         pkg_info.package = owner;
                     }
+                }
+            }
+
+            // A file the package manager owns belongs to that package however
+            // it's opened, so even a read-only open may claim it.
+            let mut claims = writes;
+            if !writes && full_path_str == tracked_path {
+                if let Some(owner) = pm.as_ref().and_then(|pm| query_owner_cached(&full_path_str, pm, &package_cache)) {
+                    pkg_info.package = owner;
+                    claims = true;
                 }
             }
 
@@ -538,13 +586,15 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
                 &tracked_path,
                 &pkg_info.package,
                 &pkg_info.process,
-                is_ignored_proc
+                is_ignored_proc || !claims
             ) {
                 eprintln!("DB error: {}", e);
             }
 
             let indicator = if is_ignored_proc {
                 "~"
+            } else if !claims {
+                "."
             } else if pkg_info.via_parent {
                 "^"
             } else {
@@ -585,13 +635,14 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
 struct Event {
     pid: u32,
     dfd: i32,
+    flags: u32,
     comm: [u8; 16],
     filename: [u8; 256],
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{get_tracked_path, is_interpreter, script_from_argv};
+    use super::{get_tracked_path, is_interpreter, open_writes, script_from_argv};
     use crate::config::MonitoredDir;
     use std::path::Path;
 
@@ -681,6 +732,17 @@ mod tests {
         let home = Path::new("/home/u");
         let d = dirs(&[(".cache", None)]);
         assert_eq!(get_tracked_path("/home/u2/.cache/foo/x", home, &d, 1), None);
+    }
+
+    #[test]
+    fn read_only_opens_do_not_write() {
+        assert!(!open_writes(libc::O_RDONLY as u32));
+        assert!(!open_writes((libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u32));
+        assert!(open_writes(libc::O_WRONLY as u32));
+        assert!(open_writes(libc::O_RDWR as u32));
+        assert!(open_writes((libc::O_RDONLY | libc::O_CREAT) as u32));
+        assert!(open_writes((libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u32));
+        assert!(open_writes(super::EVENT_CREATED));
     }
 
     fn argv(args: &[&str]) -> Vec<String> {

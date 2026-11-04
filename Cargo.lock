@@ -364,6 +364,7 @@ dependencies = [
  "dirs",
  "libbpf-cargo",
  "libbpf-rs",
+ "libc",
  "nix 0.29.0",
  "owo-colors",
  "rusqlite",

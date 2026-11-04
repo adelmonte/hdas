@@ -10,7 +10,7 @@ Linux applications scatter files across `~/.cache`, `~/.local`, `~/.config`, `/e
 
 ## The Solution
 
-HDAS attaches eBPF programs to the kernel's `openat` and `openat2` syscalls to trace file operations in real-time with minimal overhead. Each file access is resolved to its originating package through process tree walking and package manager queries. The result is a database mapping every tracked file to the package that created it — queryable, cleanable, and exportable as JSON.
+HDAS attaches eBPF programs to the kernel's `openat`, `openat2`, `mkdir` and `rename` syscalls to trace file operations in real-time with minimal overhead. Each file access is resolved to its originating package through process tree walking and package manager queries. The result is a database mapping every tracked file to the package that created it — queryable, cleanable, and exportable as JSON.
 
 ## Features
 
@@ -231,6 +231,7 @@ Output indicators:
 - `[+]` Direct match — process owns the file
 - `[^]` Parent match — attributed via ancestor process
 - `[~]` Ignored process — accessor only, doesn't overwrite creator
+- `[.]` Read-only open — accessor only, doesn't set a creator
 
 ### Configuration file
 
@@ -458,7 +459,9 @@ HDAS distinguishes between the process that *created* a file and processes that 
 
 **Problem:** If you `cat ~/.config/app/settings.conf`, the file gets attributed to `coreutils` instead of the app that created it.
 
-**Solution:** Configured "ignored processes" (editors, pagers, shells) only update the `last_accessed_by` field, never overwriting `created_by`. This ensures that opening a config in vim doesn't lose the original creator attribution.
+**Solution:** Only operations that can create or write set `created_by`: opens with `O_CREAT`, `O_WRONLY` or `O_RDWR`, successful `mkdir` calls (so `mkdir -p` on an existing directory claims nothing), and the target of a successful `rename` (so apps that save by writing a temporary and renaming it over the real file are caught). The exception is a file the package manager owns, which belongs to its package however it's opened. Read-only opens — a file browser listing `~/.cache`, a previewer, `cat` — only update `last_accessed_by`, so a path stays `unknown` until something writes to it. On top of that, configured "ignored processes" (editors, pagers, shells) never set `created_by` even when they write, so saving a config in vim doesn't steal the original creator attribution.
+
+Orphan detection counts names that installed packages *provide*, so switching to a renamed package (`booster` → `booster-git`, `foo` → `foo-bin`) doesn't orphan the old name's files.
 
 ### Database schema
 
