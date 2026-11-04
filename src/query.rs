@@ -600,7 +600,7 @@ pub fn show_status(json: bool) -> Result<()> {
         (Some(false), "inactive".to_string())
     };
 
-    let last_event_str = last_event.map(|ts| format_time(ts));
+    let last_event_str = last_event.map(format_time);
     let package_manager = match crate::pkgmgr::PkgMgr::resolve_optional(&config) {
         Ok(Some(pm)) => Some(pm.name().to_string()),
         Ok(None) => Some("none (Nix/Guix store only)".to_string()),
@@ -815,9 +815,12 @@ fn find_matching_dir(
     (None, None)
 }
 
+/// (path, old package, new package)
+type Reassigned = (String, String, String);
+
 /// Re-check orphan files against the package manager and fix misattributions.
 /// Returns (reassigned, removed) counts.
-fn recheck_orphans(db: &crate::db::Database) -> Result<(Vec<(String, String, String)>, usize)> {
+fn recheck_orphans(db: &crate::db::Database) -> Result<(Vec<Reassigned>, usize)> {
     let pm = crate::pkgmgr::PkgMgr::resolve_optional(&Config::load()?)?;
 
     let orphans = db.get_orphans()?;
@@ -827,13 +830,13 @@ fn recheck_orphans(db: &crate::db::Database) -> Result<(Vec<(String, String, Str
 
     let records = db.get_files_for_packages(&orphans)?;
 
-    let mut reassigned: Vec<(String, String, String)> = Vec::new();
+    let mut reassigned: Vec<Reassigned> = Vec::new();
     let mut removed = 0usize;
 
     for record in &records {
         // Check existence first — it's free, while query_owner spawns a process
         if !Path::new(&record.path).exists() {
-            db.delete_file_records(&[record.path.clone()])?;
+            db.delete_file_records(std::slice::from_ref(&record.path))?;
             removed += 1;
             continue;
         }
@@ -925,7 +928,7 @@ pub fn exclude_path_cmd(path: &str, json: bool) -> Result<()> {
     let added = crate::config::Config::add_to_array("excluded_paths", &expanded)?;
 
     let db = crate::db::Database::new()?;
-    let pruned = db.prune_excluded(&[expanded.clone()])?;
+    let pruned = db.prune_excluded(std::slice::from_ref(&expanded))?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({
