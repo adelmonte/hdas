@@ -125,9 +125,14 @@ fn get_script_path(pid: u32) -> Option<String> {
     script_from_argv(&args, cwd.as_deref())
 }
 
-fn resolve_path(path: &str, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageCache) -> Option<Resolved> {
+fn resolve_path(path: &str, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageCache, home: &std::path::Path) -> Option<Resolved> {
     if let Some(r) = crate::sources::path_package(path) {
         return Some(r);
+    }
+    // Nothing under $HOME is packaged (local_package_for_tree covers it), so
+    // skip a slow owner query that can only fail
+    if std::path::Path::new(path).starts_with(home) {
+        return None;
     }
     let package = query_owner_cached(path, pm?, cache)?;
     Some(Resolved { package, path: None })
@@ -136,17 +141,17 @@ fn resolve_path(path: &str, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageC
 /// Resolve the package for a single process: its sandbox if it runs in one,
 /// then the script it runs if its exe is an interpreter and the script is
 /// packaged, otherwise the exe itself.
-fn package_for_pid(pid: u32, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageCache) -> Option<Resolved> {
+fn package_for_pid(pid: u32, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageCache, home: &std::path::Path) -> Option<Resolved> {
     let exe = get_exe_path(pid)?;
     if let Some(r) = crate::sources::sandbox_package(pid, &exe) {
         return Some(r);
     }
     if is_interpreter(&exe) {
-        if let Some(r) = get_script_path(pid).and_then(|s| resolve_path(&s, pm, cache)) {
+        if let Some(r) = get_script_path(pid).and_then(|s| resolve_path(&s, pm, cache, home)) {
             return Some(r);
         }
     }
-    resolve_path(&exe, pm, cache)
+    resolve_path(&exe, pm, cache, home)
 }
 
 /// Fallback for an unresolved process tree: the first process (starting
@@ -168,12 +173,12 @@ fn local_package_for_tree(pid: u32, home: &std::path::Path) -> Option<Resolved> 
     None
 }
 
-fn get_package_for_pid_tree(pid: u32, comm: &str, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageCache) -> PackageInfo {
+fn get_package_for_pid_tree(pid: u32, comm: &str, pm: Option<&crate::pkgmgr::PkgMgr>, cache: &PackageCache, home: &std::path::Path) -> PackageInfo {
     let mut current_pid = pid;
     let mut depth = 0;
     const MAX_DEPTH: u32 = 10;
 
-    if let Some(r) = package_for_pid(pid, pm, cache) {
+    if let Some(r) = package_for_pid(pid, pm, cache, home) {
         return PackageInfo {
             package: r.package,
             process: comm.to_string(),
@@ -188,7 +193,7 @@ fn get_package_for_pid_tree(pid: u32, comm: &str, pm: Option<&crate::pkgmgr::Pkg
             _ => break,
         };
 
-        if let Some(r) = package_for_pid(ppid, pm, cache) {
+        if let Some(r) = package_for_pid(ppid, pm, cache, home) {
             let parent_comm = get_comm(ppid).unwrap_or_else(|| "unknown".to_string());
             return PackageInfo {
                 package: r.package,
@@ -532,9 +537,14 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
             }
 
             // Only now do the expensive package resolution
-            let mut pkg_info = get_package_for_pid_tree(event.pid, comm, pm.as_ref(), &package_cache);
+            let mut pkg_info = get_package_for_pid_tree(event.pid, comm, pm.as_ref(), &package_cache, &home);
 
-            if let Some(pm) = &pm {
+            // Package managers never own files under $HOME, and each owner
+            // query can take hundreds of milliseconds (pacman -Qo loads its
+            // whole database) while events back up in the kernel buffer.
+            let owner_pm = pm.as_ref().filter(|_| !full_path.starts_with(&home));
+
+            if let Some(pm) = owner_pm {
                 if pm.is_self_package(&pkg_info.package) || pkg_info.package == "unknown" {
                     if let Some(owner) = query_owner_cached(&full_path_str, pm, &package_cache) {
                         pkg_info.package = owner;
@@ -546,7 +556,7 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
             // it's opened, so even a read-only open may claim it.
             let mut claims = writes;
             if !writes && full_path_str == tracked_path {
-                if let Some(owner) = pm.as_ref().and_then(|pm| query_owner_cached(&full_path_str, pm, &package_cache)) {
+                if let Some(owner) = owner_pm.and_then(|pm| query_owner_cached(&full_path_str, pm, &package_cache)) {
                     pkg_info.package = owner;
                     claims = true;
                 }
