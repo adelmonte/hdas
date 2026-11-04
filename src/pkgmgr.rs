@@ -146,7 +146,9 @@ impl PkgMgr {
         }
     }
 
-    /// List every installed package name.
+    /// List every installed package name, plus the names installed packages
+    /// provide where the package manager reports them, so a package replaced
+    /// by a renamed one (booster -> booster-git) still counts as installed.
     pub fn list_installed(&self) -> Result<HashSet<String>, std::io::Error> {
         if matches!(self, Self::Portage) {
             // /var/db/pkg/<category>/<package-version>/ is Portage's
@@ -170,15 +172,15 @@ impl PkgMgr {
         }
 
         let output = match self {
-            Self::Pacman => Command::new("pacman").args(["-Qq"]).env("LC_ALL", "C").output()?,
+            Self::Pacman => Command::new("pacman").args(["-Qi"]).env("LC_ALL", "C").output()?,
             // Handled by the VDB scan above; kept exhaustive for the match
             Self::Portage => unreachable!("Portage returned before spawning"),
             Self::Dpkg   => Command::new("dpkg-query")
-                .args(["-W", "-f", "${Package}\\n"])
+                .args(["-W", "-f", "${Package}\\n${Provides}\\n"])
                 .env("LC_ALL", "C")
                 .output()?,
             Self::Rpm => Command::new("rpm")
-                .args(["-qa", "--qf", "%{NAME}\\n"])
+                .args(["-qa", "--qf", "%{NAME}\\n[%{PROVIDES}\\n]"])
                 .env("LC_ALL", "C")
                 .output()?,
             Self::Xbps => Command::new("xbps-query").arg("-l").env("LC_ALL", "C").output()?,
@@ -190,6 +192,13 @@ impl PkgMgr {
 
         let text = String::from_utf8_lossy(&output.stdout);
         let set = match self {
+            Self::Pacman => parse_pacman_info(&text),
+            // dpkg Provides is a comma-separated list on the line after the name
+            Self::Dpkg => text.lines()
+                .flat_map(|line| line.split(','))
+                .map(provided_name)
+                .filter(|s| !s.is_empty())
+                .collect(),
             // xbps-query -l outputs "ii <pkg>-<ver>  <desc>" — we need column 2 minus the version
             Self::Xbps => text.lines().filter_map(|line| {
                 let pkg_ver = line.split_whitespace().nth(1)?;
@@ -203,9 +212,9 @@ impl PkgMgr {
                 if trimmed.is_empty() { return None; }
                 Some(strip_package_version(trimmed))
             }).collect(),
-            // pacman, dpkg, rpm give clean package-per-line
+            // rpm gives names and provides one per line, provides with versions
             _ => text.lines()
-                .map(|s| s.trim().to_string())
+                .map(provided_name)
                 .filter(|s| !s.is_empty())
                 .collect(),
         };
@@ -326,7 +335,7 @@ impl PkgMgr {
 
     /// Returns true if the given package name is the package manager itself.
     pub fn is_self_package(&self, pkg: &str) -> bool {
-        self.manager_package_names().iter().any(|&n| n == pkg)
+        self.manager_package_names().contains(&pkg)
     }
 }
 
@@ -352,6 +361,33 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process
             Err(_) => return None,
         }
     }
+}
+
+/// Package names from `pacman -Qi`: each Name, and every entry of its
+/// Provides line with any version constraint dropped.
+fn parse_pacman_info(text: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        match key.trim() {
+            "Name" => {
+                set.insert(value.trim().to_string());
+            }
+            "Provides" if value.trim() != "None" => {
+                set.extend(value.split_whitespace().map(provided_name).filter(|s| !s.is_empty()));
+            }
+            _ => {}
+        }
+    }
+    set
+}
+
+/// The bare name of a provides entry: "photocraft=0.20.1" and
+/// "libfoo (= 1.2)" become "photocraft" and "libfoo".
+fn provided_name(entry: &str) -> String {
+    let entry = entry.trim();
+    let end = entry.find(['=', '<', '>', ' ', '(']).unwrap_or(entry.len());
+    entry[..end].to_string()
 }
 
 /// Strip a trailing "-version" from a "category/package-version" name by
@@ -438,7 +474,27 @@ fn which(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_owner_in_vdb, parse_contents_line, strip_package_version, PkgMgr};
+    use super::{find_owner_in_vdb, parse_contents_line, parse_pacman_info, provided_name, strip_package_version, PkgMgr};
+
+    #[test]
+    fn pacman_provides_count_as_installed() {
+        let info = "Name            : booster-git\nVersion         : 0.13-1\nProvides        : booster  initramfs\n\n\
+                    Name            : photocraft-bin\nProvides        : photocraft=0.20.1\n\n\
+                    Name            : zlib\nProvides        : None\n";
+        let set = parse_pacman_info(info);
+        for name in ["booster-git", "booster", "initramfs", "photocraft-bin", "photocraft", "zlib"] {
+            assert!(set.contains(name), "{name}");
+        }
+        assert!(!set.contains("None"));
+    }
+
+    #[test]
+    fn provided_names_drop_versions() {
+        assert_eq!(provided_name("photocraft=0.20.1"), "photocraft");
+        assert_eq!(provided_name(" libfoo (= 1.2)"), "libfoo");
+        assert_eq!(provided_name("sh>=5"), "sh");
+        assert_eq!(provided_name("plain"), "plain");
+    }
 
     #[test]
     fn os_release_detection() {
