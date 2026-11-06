@@ -222,13 +222,32 @@ fn get_comm(pid: u32) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// Lexically normalize an absolute path: drop empty and "." components,
+/// resolve "..", and strip any trailing slash. "/home/u/.config/." and
+/// "/home/u/.config/" both name ~/.config itself, and must not be recorded
+/// as something inside it.
+pub fn normalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 pub fn get_tracked_path(
     full_path: &str,
     home: &std::path::Path,
     monitored_dirs: &[crate::config::MonitoredDir],
     default_depth: u32,
 ) -> Option<String> {
-    let full_path = full_path.trim_end_matches('/');
+    let normalized = normalize_path(full_path);
+    let full_path = normalized.as_str();
 
     for dir in monitored_dirs {
         if !dir.path.starts_with('/') {
@@ -281,13 +300,13 @@ pub fn get_tracked_path(
         let after_base = &relative[prefix.len()..];
         let parts: Vec<&str> = after_base.split('/').filter(|s| !s.is_empty()).collect();
 
-        let effective_depth = if base == ".local"
-            && parts.first().is_some_and(|s| matches!(*s, "share" | "state" | "lib"))
-        {
-            depth + 1
-        } else {
-            depth
-        };
+        let is_xdg_base = base == ".local"
+            && parts.first().is_some_and(|s| matches!(*s, "share" | "state" | "lib"));
+        if is_xdg_base && parts.len() < 2 {
+            // ~/.local/share itself is a shared root, not an app dir
+            return None;
+        }
+        let effective_depth = if is_xdg_base { depth + 1 } else { depth };
 
         let tracked_parts: Vec<&str> = parts.into_iter().take(effective_depth as usize).collect();
         if tracked_parts.is_empty() {
@@ -453,6 +472,7 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
     let recorded_paths: RefCell<HashMap<String, String>> = RefCell::new(db.get_package_paths().unwrap_or_default());
 
     let package_cache: PackageCache = RefCell::new(HashMap::new());
+    let data_dir = crate::db::data_dir();
     let monitor_pid = std::process::id();
 
     let perf = libbpf_rs::PerfBufferBuilder::new(&skel.maps.events)
@@ -477,7 +497,7 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
             };
 
             let full_path = if filename.starts_with('/') {
-                std::path::PathBuf::from(filename)
+                std::path::PathBuf::from(normalize_path(filename))
             } else {
                 // Resolve relative opens against the process's actual cwd;
                 // dirfd-relative opens can't be resolved, so drop them.
@@ -485,14 +505,14 @@ pub fn run_monitor(quiet: bool) -> Result<()> {
                     return;
                 }
                 match fs::read_link(format!("/proc/{}/cwd", event.pid)) {
-                    Ok(cwd) => cwd.join(filename),
+                    Ok(cwd) => std::path::PathBuf::from(normalize_path(&cwd.join(filename).to_string_lossy())),
                     Err(_) => return,
                 }
             };
 
             let full_path_str = full_path.to_string_lossy();
 
-            if excluded_paths.iter().any(|ex| {
+            if full_path.starts_with(&data_dir) || excluded_paths.iter().any(|ex| {
                 let base = ex.trim_end_matches('/');
                 full_path_str.starts_with(base)
                     && (full_path_str.len() == base.len() || full_path_str[base.len()..].starts_with('/'))
@@ -652,7 +672,7 @@ struct Event {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_tracked_path, is_interpreter, open_writes, script_from_argv};
+    use super::{get_tracked_path, is_interpreter, normalize_path, open_writes, script_from_argv};
     use crate::config::MonitoredDir;
     use std::path::Path;
 
@@ -702,6 +722,29 @@ mod tests {
             get_tracked_path("/home/u/.local/bin/tool", home, &d, 1),
             Some("/home/u/.local/bin".to_string())
         );
+    }
+
+    #[test]
+    fn local_xdg_roots_are_not_tracked() {
+        let home = Path::new("/home/u");
+        let d = dirs(&[(".local", None)]);
+        assert_eq!(get_tracked_path("/home/u/.local/share", home, &d, 1), None);
+        assert_eq!(get_tracked_path("/home/u/.local/share/", home, &d, 1), None);
+        assert_eq!(get_tracked_path("/home/u/.local/state", home, &d, 1), None);
+        assert_eq!(get_tracked_path("/home/u/.local/share/.", home, &d, 1), None);
+    }
+
+    #[test]
+    fn dot_components_are_normalized() {
+        let home = Path::new("/home/u");
+        let d = dirs(&[(".config", None), ("/etc/", Some(0))]);
+        assert_eq!(get_tracked_path("/home/u/.config/.", home, &d, 1), None);
+        assert_eq!(get_tracked_path("/home/u/.config/./foo/bar", home, &d, 1), Some("/home/u/.config/foo".to_string()));
+        assert_eq!(get_tracked_path("/home/u/.config/foo/../..", home, &d, 1), None);
+        assert_eq!(get_tracked_path("/etc/pacman.d/scripts/.", home, &d, 1), Some("/etc/pacman.d/scripts".to_string()));
+        assert_eq!(get_tracked_path("/etc/request-key.d/", home, &d, 1), Some("/etc/request-key.d".to_string()));
+        assert_eq!(normalize_path("//a/./b//c/"), "/a/b/c");
+        assert_eq!(normalize_path("/.."), "/");
     }
 
     #[test]

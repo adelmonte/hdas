@@ -62,11 +62,15 @@ pub fn create_dir_all_with_owner(path: &std::path::Path, uid: Option<u32>, gid: 
     Ok(())
 }
 
+/// Where hdas keeps its own database; never monitored or deleted
+pub fn data_dir() -> PathBuf {
+    get_user_home().join(".local/share/hdas")
+}
+
 impl Database {
     pub fn new() -> Result<Self> {
-        let (home, uid, gid) = get_user_info();
-        let mut db_dir = home;
-        db_dir.push(".local/share/hdas");
+        let (_, uid, gid) = get_user_info();
+        let db_dir = data_dir();
         create_dir_all_with_owner(&db_dir, uid, gid)?;
 
         let db_path = db_dir.join("attributions.db");
@@ -259,6 +263,24 @@ impl Database {
             self.conn.prepare(&sql)?.execute(params.as_slice())?;
         }
         Ok(())
+    }
+
+    /// Drop records `is_protected` rejects (malformed paths like "~/.config/.",
+    /// monitored roots, hdas's own data). Older monitors recorded these.
+    pub fn prune_unsafe(&self, is_protected: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files")?;
+        let paths: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let pruned: Vec<String> = paths
+            .into_iter()
+            .filter(|p| is_protected(p))
+            .collect();
+
+        self.batch_delete(&pruned)?;
+        Ok(pruned)
     }
 
     pub fn prune_excluded(&self, excluded_paths: &[String]) -> Result<Vec<String>> {

@@ -27,42 +27,90 @@ fn get_path_size(path: &Path) -> u64 {
     }
 }
 
-/// Paths that must never be deletion targets: the home directory itself and
-/// every monitored root (e.g. ~/.cache, /etc). A stray database record for
-/// one of these would otherwise let clean/clean-orphans remove it wholesale.
-fn protected_roots() -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
-    let home = crate::db::get_user_home();
-    let home_str = home.to_string_lossy();
-    let home_str = home_str.trim_end_matches('/');
-    set.insert(home_str.to_string());
-
-    if let Ok(config) = crate::config::Config::load() {
-        for dir in &config.monitored_dirs {
-            let path = if dir.path.starts_with('/') {
-                dir.path.trim_end_matches('/').to_string()
-            } else {
-                format!("{}/{}", home_str, dir.path.trim_matches('/'))
-            };
-            set.insert(path);
-        }
-    }
-    set
+/// Paths that must never be deletion targets: the home directory, every
+/// monitored root (e.g. ~/.cache, /etc), the XDG roots under ~/.local, and
+/// hdas's own data. A stray database record for one of these would otherwise
+/// let clean/clean-orphans remove it wholesale.
+pub struct Protected {
+    roots: std::collections::HashSet<String>,
+    data_dir: String,
 }
 
-fn filter_protected(records: Vec<FileRecord>, json: bool) -> Vec<FileRecord> {
-    let protected = protected_roots();
+impl Protected {
+    pub fn load() -> Self {
+        let mut roots = std::collections::HashSet::new();
+        let home = crate::db::get_user_home();
+        let home_str = crate::monitor::normalize_path(&home.to_string_lossy());
+        roots.insert(home_str.clone());
+
+        if let Ok(config) = crate::config::Config::load() {
+            for dir in &config.monitored_dirs {
+                let path = if dir.path.starts_with('/') {
+                    crate::monitor::normalize_path(&dir.path)
+                } else {
+                    crate::monitor::normalize_path(&format!("{}/{}", home_str, dir.path))
+                };
+                if path.ends_with("/.local") {
+                    for sub in ["share", "state", "lib"] {
+                        roots.insert(format!("{}/{}", path, sub));
+                    }
+                }
+                roots.insert(path);
+            }
+        }
+        let data_dir = crate::monitor::normalize_path(&crate::db::data_dir().to_string_lossy());
+        Protected { roots, data_dir }
+    }
+
+    /// Why `path` must not be deleted, if it mustn't. Records not in
+    /// normalized form ("~/.config/.", "/etc/foo/") came from older monitors
+    /// and may name a monitored root or something other than what was written.
+    pub fn reason(&self, path: &str) -> Option<&'static str> {
+        if crate::monitor::normalize_path(path) != path {
+            return Some("malformed record");
+        }
+        let is_under = |base: &str| path == base || path.starts_with(&format!("{}/", base));
+        if self.roots.iter().any(|root| root == path || root.starts_with(&format!("{}/", path))) {
+            return Some("monitored root");
+        }
+        if is_under(&self.data_dir) {
+            return Some("hdas data");
+        }
+        None
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.reason(path).is_some()
+    }
+}
+
+/// Drop records that must not be deleted: protected paths, and paths outside
+/// $HOME that an installed package owns (pacman removes those itself, and
+/// deleting them would break the package).
+pub fn filter_protected(records: Vec<FileRecord>, quiet: bool) -> Vec<FileRecord> {
+    let protected = Protected::load();
+    let home = crate::db::get_user_home();
+    let pm = crate::config::Config::load()
+        .ok()
+        .and_then(|c| crate::pkgmgr::PkgMgr::resolve_optional(&c).ok().flatten());
     records
         .into_iter()
         .filter(|r| {
-            if protected.contains(r.path.trim_end_matches('/')) {
-                if !json {
-                    eprintln!("Refusing to delete monitored root: {}", r.path);
+            if let Some(reason) = protected.reason(&r.path) {
+                if !quiet {
+                    eprintln!("Refusing to delete {}: {}", reason, r.path);
                 }
-                false
-            } else {
-                true
+                return false;
             }
+            if !Path::new(&r.path).starts_with(&home) && Path::new(&r.path).exists() {
+                if let Some(owner) = pm.as_ref().and_then(|pm| pm.query_owner(&r.path)) {
+                    if !quiet {
+                        eprintln!("Refusing to delete {}: owned by installed package {}", r.path, owner);
+                    }
+                    return false;
+                }
+            }
+            true
         })
         .collect()
 }
@@ -479,6 +527,7 @@ struct PruneResult {
     deleted_files: usize,
     excluded_paths: Vec<String>,
     ignored_packages: usize,
+    unsafe_paths: Vec<String>,
 }
 
 pub fn prune(json: bool) -> Result<()> {
@@ -486,6 +535,8 @@ pub fn prune(json: bool) -> Result<()> {
     let config = crate::config::Config::load()?;
 
     let pruned = db.prune_deleted()?;
+    let protected = Protected::load();
+    let unsafe_paths = db.prune_unsafe(|p| protected.contains(p))?;
     let excluded = db.prune_excluded(&config.excluded_paths)?;
     let ignored = db.prune_ignored_packages(&config.ignored_packages)?;
 
@@ -494,6 +545,7 @@ pub fn prune(json: bool) -> Result<()> {
             deleted_files: pruned,
             excluded_paths: excluded,
             ignored_packages: ignored,
+            unsafe_paths,
         })?);
         return Ok(());
     }
@@ -519,7 +571,18 @@ pub fn prune(json: bool) -> Result<()> {
         println!("Pruned {} record(s) from ignored packages", ignored);
     }
 
-    if pruned == 0 && excluded.is_empty() && ignored == 0 {
+    if !unsafe_paths.is_empty() {
+        println!("Pruned {} record(s) for monitored roots or malformed paths:", unsafe_paths.len());
+        for path in &unsafe_paths {
+            if color {
+                println!("  {}", path.dimmed());
+            } else {
+                println!("  {}", path);
+            }
+        }
+    }
+
+    if pruned == 0 && excluded.is_empty() && ignored == 0 && unsafe_paths.is_empty() {
         println!("Nothing to prune");
     }
 

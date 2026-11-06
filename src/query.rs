@@ -96,13 +96,18 @@ fn maybe_prune(db: &crate::db::Database, json: bool) -> Result<usize> {
     let config = Config::load()?;
     if config.auto_prune {
         let pruned = db.prune_deleted()?;
+        let protected = crate::cleanup::Protected::load();
+        let unsafe_paths = db.prune_unsafe(|p| protected.contains(p))?;
         let excluded = db.prune_excluded(&config.excluded_paths)?;
         let ignored = db.prune_ignored_packages(&config.ignored_packages)?;
-        let total = pruned + excluded.len() + ignored;
+        let total = pruned + unsafe_paths.len() + excluded.len() + ignored;
         if total > 0 && !json {
             let mut parts = Vec::new();
             if pruned > 0 {
                 parts.push(format!("{} deleted file(s)", pruned));
+            }
+            if !unsafe_paths.is_empty() {
+                parts.push(format!("{} monitored-root/malformed record(s)", unsafe_paths.len()));
             }
             if !excluded.is_empty() {
                 parts.push(format!("{} excluded-path record(s)", excluded.len()));
@@ -243,7 +248,7 @@ pub fn show_orphans(json: bool) -> Result<()> {
     if json {
         let mut output = Vec::new();
         for pkg in orphans {
-            let records = db.query_package(&pkg)?;
+            let records = crate::cleanup::filter_protected(db.query_package(&pkg)?, true);
             if !records.is_empty() {
                 let files: Vec<OrphanFile> = records.iter().map(|r| {
                     let exists = Path::new(&r.path).exists();
@@ -268,7 +273,7 @@ pub fn show_orphans(json: bool) -> Result<()> {
     println!("Files from uninstalled packages:\n");
     let mut all_deleted_pkgs = 0usize;
     for pkg in orphans {
-        let records = db.query_package(&pkg)?;
+        let records = crate::cleanup::filter_protected(db.query_package(&pkg)?, true);
         if !records.is_empty() {
             let existing_count = records.iter().filter(|r| Path::new(&r.path).exists()).count();
             let deleted_count = records.len() - existing_count;
