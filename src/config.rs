@@ -295,7 +295,7 @@ tracking_depth = 1
 auto_prune = true
 
 # Package manager: "auto" (from /etc/os-release, then installed binaries),
-# or one of "pacman", "portage", "dpkg", "rpm", "xbps", "apk"
+# or one of "pacman", "portage", "dpkg", "rpm", "xbps", "apk", "native"
 package_manager = "auto"
 
 # Directories to monitor

@@ -11,6 +11,7 @@ pub enum PkgMgr {
     Rpm,
     Xbps,
     Apk,
+    Native,
 }
 
 impl PkgMgr {
@@ -54,7 +55,7 @@ impl PkgMgr {
         std::path::Path::new("/nix/store").is_dir() || std::path::Path::new("/gnu/store").is_dir()
     }
 
-    pub const ALL_NAMES: &'static [&'static str] = &["pacman", "portage", "dpkg", "rpm", "xbps", "apk"];
+    pub const ALL_NAMES: &'static [&'static str] = &["pacman", "portage", "dpkg", "rpm", "xbps", "apk", "native"];
 
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
@@ -64,6 +65,7 @@ impl PkgMgr {
             "rpm" | "dnf" | "zypper" => Some(Self::Rpm),
             "xbps" => Some(Self::Xbps),
             "apk" => Some(Self::Apk),
+            "native" => Some(Self::Native),
             _ => None,
         }
     }
@@ -82,7 +84,7 @@ impl PkgMgr {
             }
         }
 
-        [Self::Pacman, Self::Portage, Self::Dpkg, Self::Rpm, Self::Xbps, Self::Apk]
+        [Self::Pacman, Self::Portage, Self::Dpkg, Self::Rpm, Self::Xbps, Self::Apk, Self::Native]
             .into_iter()
             .find(|pm| pm.is_available())
     }
@@ -105,6 +107,7 @@ impl PkgMgr {
                 "fedora" | "rhel" | "centos" | "suse" | "opensuse" | "mageia" => Some(Self::Rpm),
                 "void" => Some(Self::Xbps),
                 "alpine" => Some(Self::Apk),
+                "native" => Some(Self::Native),
                 _ => None,
             })
     }
@@ -117,6 +120,7 @@ impl PkgMgr {
             Self::Rpm     => which("rpm"),
             Self::Xbps    => which("xbps-query"),
             Self::Apk     => which("apk"),
+            Self::Native  => which("native"),
         }
     }
 
@@ -132,6 +136,7 @@ impl PkgMgr {
             Self::Rpm    => &["rpm", "dnf", "yum"],
             Self::Xbps   => &["xbps-install"],
             Self::Apk    => &["apk"],
+            Self::Native => &["native"],
         }
     }
 
@@ -143,6 +148,7 @@ impl PkgMgr {
             Self::Rpm     => "rpm",
             Self::Xbps    => "xbps",
             Self::Apk     => "apk",
+            Self::Native  => "native",
         }
     }
 
@@ -188,6 +194,7 @@ impl PkgMgr {
                 .args(["list", "--installed", "-q"])
                 .env("LC_ALL", "C")
                 .output()?,
+            Self::Native => Command::new("native").arg("list").env("LC_ALL", "C").output()?,
         };
 
         let text = String::from_utf8_lossy(&output.stdout);
@@ -212,6 +219,11 @@ impl PkgMgr {
                 if trimmed.is_empty() { return None; }
                 Some(strip_package_version(trimmed))
             }).collect(),
+            // native list outputs "<pkg> <ver>"
+            Self::Native => text.lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .map(str::to_string)
+                .collect(),
             // rpm gives names and provides one per line, provides with versions
             _ => text.lines()
                 .map(provided_name)
@@ -329,6 +341,17 @@ impl PkgMgr {
                 let owned_by = text.find("is owned by ")?;
                 let after = &text[owned_by + 12..];
                 Some(strip_package_version(after.trim()))
+            }
+            Self::Native => {
+                let output = run_with_timeout(
+                    Command::new("native").args(["owns", path]).env("LC_ALL", "C"),
+                    TIMEOUT,
+                )?;
+                if !output.status.success() { return None; }
+                let text = String::from_utf8_lossy(&output.stdout);
+                // "<path> is owned by <package>"
+                let owned_by = text.find("is owned by ")?;
+                Some(text[owned_by + 12..].trim().to_string())
             }
         }
     }
